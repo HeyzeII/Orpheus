@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../network/orpheus_beacon_service.dart';
 import '../../ui/widgets/sidebar.dart';
 
 /// Centralized reactive coordinator for shell navigation, tab switching,
@@ -14,6 +15,10 @@ class AppNavigationCoordinator {
 
   /// Reactive notifier for the desktop lyrics slide-up panel visibility.
   final ValueNotifier<bool> desktopLyricsOpen = ValueNotifier<bool>(false);
+
+  /// Optional peer node requested for immediate selection in Modo Nexus.
+  final ValueNotifier<DiscoveredNode?> pendingNexusNode =
+      ValueNotifier<DiscoveredNode?>(null);
 
   /// Navigates to a target [destination] and closes any overlay panels.
   void navigateTo(NavDestination destination) {
@@ -57,6 +62,12 @@ class AppNavigationCoordinator {
     }
     desktopLyricsOpen.value = false;
     currentDestination.value = NavDestination.nexus;
+  }
+
+  /// Registers [node] as the target peer and navigates to Modo Nexus.
+  void navigateToNexusWithNode(BuildContext context, DiscoveredNode node) {
+    pendingNexusNode.value = node;
+    navigateToNexus(context);
   }
 
   /// Callbacks registered by LibraryView for navigating directly to album or artist.

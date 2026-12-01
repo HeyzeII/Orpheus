@@ -3,7 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
+
 import '../utils/debug_logger.dart';
+import 'local_sync_client.dart';
+import 'local_sync_server.dart';
 
 /// Represents a remote or local Orpheus peer discovered on the LAN.
 class DiscoveredNode {
@@ -14,6 +18,10 @@ class DiscoveredNode {
   final InternetAddress address;
   final String version;
   final DateTime lastSeen;
+  final bool isManual;
+
+  /// Alias indicating this node was pinned via manual IP/port connection.
+  bool get isPinned => isManual;
 
   DiscoveredNode({
     required this.deviceId,
@@ -23,6 +31,7 @@ class DiscoveredNode {
     required this.address,
     required this.version,
     required this.lastSeen,
+    this.isManual = false,
   });
 
   /// Base HTTP URL to communicate with this node's sync server.
@@ -95,6 +104,7 @@ class DiscoveredNode {
     InternetAddress? address,
     String? version,
     DateTime? lastSeen,
+    bool? isManual,
   }) {
     return DiscoveredNode(
       deviceId: deviceId ?? this.deviceId,
@@ -104,6 +114,7 @@ class DiscoveredNode {
       address: address ?? this.address,
       version: version ?? this.version,
       lastSeen: lastSeen ?? this.lastSeen,
+      isManual: isManual ?? this.isManual,
     );
   }
 
@@ -138,24 +149,33 @@ class OrpheusBeaconService {
   static const int kDefaultBeaconPort = 42424;
   static const Duration kDefaultBeaconInterval = Duration(seconds: 3);
   static const Duration kDefaultNodeTimeout = Duration(seconds: 10);
+  static const Duration kDefaultManualKeepAliveInterval = Duration(seconds: 8);
+  static const int kDefaultMaxManualPingFailures = 3;
 
   final String deviceId;
   final String _customDeviceName;
   final String _customPlatform;
   final int serverPort;
+  final Duration manualKeepAliveInterval;
+  final int maxManualPingFailures;
+  final Future<NodePingResponse> Function(DiscoveredNode node)? manualPingProbe;
 
   RawDatagramSocket? _broadcastSocket;
   RawDatagramSocket? _listeningSocket;
 
   Timer? _announcementTimer;
   Timer? _expirationTimer;
+  Timer? _manualKeepAliveTimer;
 
   bool _isAnnouncing = false;
   bool _isListening = false;
   bool _wasAnnouncingBeforePause = false;
   bool _wasListeningBeforePause = false;
+  bool _isCheckingManualNodes = false;
+  bool _isDisposed = false;
 
   final Map<String, DiscoveredNode> _activeNodes = {};
+  final Map<String, int> _manualFailureCounts = {};
 
   final StreamController<DiscoveredNode> _nodeDiscoveredController =
       StreamController<DiscoveredNode>.broadcast();
@@ -169,6 +189,9 @@ class OrpheusBeaconService {
     String? deviceName,
     String? platform,
     this.serverPort = 50505,
+    this.manualKeepAliveInterval = kDefaultManualKeepAliveInterval,
+    this.maxManualPingFailures = kDefaultMaxManualPingFailures,
+    this.manualPingProbe,
   })  : deviceId = deviceId ?? _generateRandomDeviceId(),
         _customDeviceName = deviceName ?? '',
         _customPlatform = platform ?? '';
@@ -376,17 +399,16 @@ class OrpheusBeaconService {
         // Ignore announcements from our own device
         if (node.deviceId == deviceId) continue;
 
-        final isNew = !_activeNodes.containsKey(node.deviceId);
-        _activeNodes[node.deviceId] = node;
+        final upsertResult = _upsertNode(node);
 
-        if (isNew) {
+        if (upsertResult.isNew) {
           DebugLogger.log(
-            'OrpheusBeaconService: Discovered new peer: ${node.deviceName} (${node.baseUrl})',
+            'OrpheusBeaconService: Discovered new peer: ${upsertResult.node.deviceName} (${upsertResult.node.baseUrl})',
           );
         }
 
         if (!_nodeDiscoveredController.isClosed) {
-          _nodeDiscoveredController.add(node);
+          _nodeDiscoveredController.add(upsertResult.node);
         }
         _notifyNodesChanged();
       } catch (e) {
@@ -395,7 +417,9 @@ class OrpheusBeaconService {
     }
   }
 
-  /// Removes nodes that haven't sent a beacon within [timeout].
+  /// Removes UDP nodes that haven't sent a beacon within [timeout].
+  /// Manual/pinned nodes are exempt from UDP timeout expiration and are
+  /// managed instead by HTTP keep-alive checks.
   void _purgeExpiredNodes(Duration timeout) {
     if (_activeNodes.isEmpty) return;
 
@@ -403,6 +427,7 @@ class OrpheusBeaconService {
     final expiredIds = <String>[];
 
     for (final entry in _activeNodes.entries) {
+      if (entry.value.isManual) continue;
       if (now.difference(entry.value.lastSeen) > timeout) {
         expiredIds.add(entry.key);
       }
@@ -411,6 +436,7 @@ class OrpheusBeaconService {
     if (expiredIds.isNotEmpty) {
       for (final id in expiredIds) {
         final node = _activeNodes.remove(id);
+        _manualFailureCounts.remove(id);
         DebugLogger.log(
           'OrpheusBeaconService: Node expired: ${node?.deviceName} ($id)',
         );
@@ -425,21 +451,252 @@ class OrpheusBeaconService {
     }
   }
 
+  /// Inserts or merges [incoming] into [_activeNodes], deduplicating by both
+  /// `deviceId` and `address:port` so manual HTTP connections and UDP beacons
+  /// for the same peer never create duplicate entries.
+  ({DiscoveredNode node, bool isNew}) _upsertNode(DiscoveredNode incoming) {
+    final existingById = _activeNodes[incoming.deviceId];
+    final matchingByEndpoint = _activeNodes.entries
+        .where((e) =>
+            e.key != incoming.deviceId &&
+            e.value.address.address == incoming.address.address &&
+            e.value.port == incoming.port)
+        .toList();
+
+    bool mergedManual =
+        incoming.isManual || (existingById?.isManual ?? false);
+    String targetKey = incoming.deviceId;
+    DiscoveredNode? replacedByEndpoint;
+
+    for (final entry in matchingByEndpoint) {
+      mergedManual = mergedManual || entry.value.isManual;
+      // Preserve a canonical non-fallback deviceId if the incoming node only
+      // carries a synthetic `manual_host_port` identifier.
+      if (incoming.deviceId.startsWith('manual_') &&
+          !entry.key.startsWith('manual_')) {
+        targetKey = entry.key;
+      } else {
+        replacedByEndpoint = _activeNodes.remove(entry.key);
+        _manualFailureCounts.remove(entry.key);
+      }
+    }
+
+    final isNew =
+        !_activeNodes.containsKey(targetKey) && replacedByEndpoint == null;
+
+    final mergedNode = incoming.copyWith(
+      deviceId: targetKey,
+      isManual: mergedManual,
+    );
+
+    _activeNodes[targetKey] = mergedNode;
+
+    if (mergedManual) {
+      _manualFailureCounts[targetKey] = 0;
+      _ensureManualKeepAliveTimer();
+    }
+
+    return (node: mergedNode, isNew: isNew);
+  }
+
+  /// Validates a remote node over HTTP `/api/v1/ping` and registers it as a
+  /// persistent manual node in [_activeNodes].
+  Future<DiscoveredNode> connectManualNode(
+    String host, {
+    int port = LocalSyncServer.kDefaultPort,
+    LocalSyncClient? client,
+  }) async {
+    final trimmedHost = host.trim();
+    if (trimmedHost.isEmpty) {
+      throw ArgumentError('La dirección IP o host no puede estar vacía.');
+    }
+    if (port <= 0 || port > 65535) {
+      throw ArgumentError('Puerto inválido: $port');
+    }
+
+    InternetAddress? resolvedAddress = InternetAddress.tryParse(trimmedHost);
+    if (resolvedAddress == null) {
+      if (trimmedHost.toLowerCase() == 'localhost') {
+        resolvedAddress = InternetAddress.loopbackIPv4;
+      } else {
+        final lookedUp = await InternetAddress.lookup(
+          trimmedHost,
+          type: InternetAddressType.IPv4,
+        );
+        if (lookedUp.isEmpty) {
+          throw LocalSyncClientException(
+            'No se pudo resolver la dirección: $trimmedHost',
+          );
+        }
+        resolvedAddress = lookedUp.first;
+      }
+    }
+
+    final effectiveClient = client ??
+        LocalSyncClient(baseUrl: 'http://${resolvedAddress.address}:$port');
+
+    try {
+      final ping = await effectiveClient.pingNode();
+      if (!ping.isOk) {
+        throw LocalSyncClientException(
+          'El dispositivo respondió pero no es un servidor Orpheus compatible.',
+        );
+      }
+
+      final resolvedId = ping.deviceId.trim().isNotEmpty
+          ? ping.deviceId.trim()
+          : NodePingResponse.fallbackDeviceId(resolvedAddress.address, port);
+
+      final node = DiscoveredNode(
+        deviceId: resolvedId,
+        deviceName: ping.deviceName.trim().isNotEmpty
+            ? ping.deviceName.trim()
+            : resolvedAddress.address,
+        platform: ping.platform.trim().isNotEmpty
+            ? ping.platform.trim()
+            : 'unknown',
+        port: port,
+        address: resolvedAddress,
+        version: ping.version.trim().isNotEmpty
+            ? ping.version.trim()
+            : kProtocolVersion,
+        lastSeen: DateTime.now(),
+        isManual: true,
+      );
+
+      final merged = addOrUpdateNode(node);
+      return merged;
+    } finally {
+      if (client == null) {
+        effectiveClient.close();
+      }
+    }
+  }
+
   /// Manually registers or updates a [DiscoveredNode] (useful for manual addition or tests).
-  void addOrUpdateNode(DiscoveredNode node) {
-    _activeNodes[node.deviceId] = node;
+  DiscoveredNode addOrUpdateNode(DiscoveredNode node) {
+    final result = _upsertNode(node);
     _notifyNodesChanged();
+    return result.node;
   }
 
   /// Clears all discovered nodes.
   void clearNodes() {
     _activeNodes.clear();
+    _manualFailureCounts.clear();
+    _stopManualKeepAliveTimer();
     _notifyNodesChanged();
   }
 
   /// Removes a single [DiscoveredNode] by its [deviceId] (useful for test simulations or unpairing).
   void removeNode(String deviceId) {
-    if (_activeNodes.remove(deviceId) != null) {
+    final removed = _activeNodes.remove(deviceId);
+    _manualFailureCounts.remove(deviceId);
+    if (!_activeNodes.values.any((n) => n.isManual)) {
+      _stopManualKeepAliveTimer();
+    }
+    if (removed != null) {
+      _notifyNodesChanged();
+    }
+  }
+
+  // ── Manual Node HTTP Keep-Alive ──────────────────────────────────────────
+
+  void _ensureManualKeepAliveTimer() {
+    if (_isDisposed) return;
+    if (!_activeNodes.values.any((n) => n.isManual)) return;
+    if (_manualKeepAliveTimer != null && _manualKeepAliveTimer!.isActive) return;
+
+    _manualKeepAliveTimer = Timer.periodic(manualKeepAliveInterval, (_) {
+      unawaited(checkManualNodesHealthNow());
+    });
+  }
+
+  void _stopManualKeepAliveTimer() {
+    _manualKeepAliveTimer?.cancel();
+    _manualKeepAliveTimer = null;
+  }
+
+  Future<NodePingResponse> _defaultManualPing(DiscoveredNode node) async {
+    final client = LocalSyncClient.fromNode(
+      node,
+      timeout: const Duration(seconds: 3),
+    );
+    try {
+      return await client.pingNode();
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Checks all active manual nodes via HTTP `/api/v1/ping`, updating `lastSeen`
+  /// on success and removing peers after [maxManualPingFailures] consecutive failures.
+  @visibleForTesting
+  Future<void> checkManualNodesHealthNow() async {
+    if (_isDisposed || _isCheckingManualNodes) return;
+    final manualNodes = _activeNodes.values.where((n) => n.isManual).toList();
+    if (manualNodes.isEmpty) {
+      _stopManualKeepAliveTimer();
+      return;
+    }
+
+    _isCheckingManualNodes = true;
+    bool nodesRemoved = false;
+
+    try {
+      await Future.wait(
+        manualNodes.map((node) async {
+          try {
+            final ping = manualPingProbe != null
+                ? await manualPingProbe!(node)
+                : await _defaultManualPing(node);
+
+            if (_isDisposed) return;
+            final current = _activeNodes[node.deviceId];
+            if (current == null || !current.isManual) return;
+
+            if (ping.isOk) {
+              _manualFailureCounts[node.deviceId] = 0;
+              _activeNodes[node.deviceId] = current.copyWith(
+                lastSeen: DateTime.now(),
+                deviceName: ping.deviceName.trim().isNotEmpty
+                    ? ping.deviceName.trim()
+                    : current.deviceName,
+                platform: ping.platform.trim().isNotEmpty
+                    ? ping.platform.trim()
+                    : current.platform,
+              );
+              return;
+            }
+          } catch (_) {
+            // Handled below as a failed ping attempt.
+          }
+
+          if (_isDisposed) return;
+          if (!_activeNodes.containsKey(node.deviceId)) return;
+
+          final failures = (_manualFailureCounts[node.deviceId] ?? 0) + 1;
+          _manualFailureCounts[node.deviceId] = failures;
+
+          if (failures >= maxManualPingFailures) {
+            _activeNodes.remove(node.deviceId);
+            _manualFailureCounts.remove(node.deviceId);
+            nodesRemoved = true;
+            DebugLogger.log(
+              'OrpheusBeaconService: Manual node disconnected after $failures failed pings: ${node.deviceName} (${node.baseUrl})',
+            );
+          }
+        }),
+      );
+    } finally {
+      _isCheckingManualNodes = false;
+    }
+
+    if (!_activeNodes.values.any((n) => n.isManual)) {
+      _stopManualKeepAliveTimer();
+    }
+
+    if (nodesRemoved) {
       _notifyNodesChanged();
     }
   }
@@ -457,6 +714,7 @@ class OrpheusBeaconService {
     if (_isListening) {
       stopListening();
     }
+    _stopManualKeepAliveTimer();
     DebugLogger.log('OrpheusBeaconService: Paused');
   }
 
@@ -473,12 +731,16 @@ class OrpheusBeaconService {
     if (_wasListeningBeforePause) {
       await startListening(beaconPort: beaconPort, nodeTimeout: nodeTimeout);
     }
+    _ensureManualKeepAliveTimer();
   }
 
   /// Cleans up all sockets, timers, and broadcast stream controllers.
   Future<void> dispose() async {
+    _isDisposed = true;
     stopAnnouncing();
     stopListening();
+    _stopManualKeepAliveTimer();
+    _manualFailureCounts.clear();
     _activeNodes.clear();
 
     await _nodeDiscoveredController.close();

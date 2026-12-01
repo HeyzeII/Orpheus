@@ -6,6 +6,7 @@ import '../../core/models/track.dart';
 import '../../core/network/local_sync_client.dart';
 import '../../core/network/local_sync_server.dart';
 import '../../core/network/orpheus_beacon_service.dart';
+import '../../core/services/app_navigation_coordinator.dart';
 import '../../core/services/audio_player_service.dart';
 import '../../core/services/sync_download_manager.dart';
 import '../theme/app_theme.dart';
@@ -19,10 +20,12 @@ class NearbyDevicesView extends StatefulWidget {
     super.key,
     this.beaconService,
     this.autoStartScan = true,
+    this.syncClientBuilder,
   });
 
   final OrpheusBeaconService? beaconService;
   final bool autoStartScan;
+  final LocalSyncClient Function(String baseUrl)? syncClientBuilder;
 
   @override
   State<NearbyDevicesView> createState() => _NearbyDevicesViewState();
@@ -201,29 +204,35 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
 
   Future<void> _connectManualIp() async {
     final ip = _ipController.text.trim();
-    final port = int.tryParse(_portController.text.trim()) ?? 50505;
+    final portText = _portController.text.trim();
+    final port = portText.isEmpty ? LocalSyncServer.kDefaultPort : int.tryParse(portText);
 
     if (ip.isEmpty) {
       AppToast.showText(context, 'Por favor introduce una dirección IP válida');
       return;
     }
+    if (port == null || port <= 0 || port > 65535) {
+      AppToast.showText(context, 'Por favor introduce un puerto válido (1-65535)');
+      return;
+    }
 
     setState(() => _isManualConnecting = true);
     final baseUrl = 'http://$ip:$port';
-    final client = LocalSyncClient(baseUrl: baseUrl);
+    final customClient = widget.syncClientBuilder?.call(baseUrl);
 
     try {
-      final ping = await client.pingNode();
+      final node = await _beacon.connectManualNode(
+        ip,
+        port: port,
+        client: customClient,
+      );
       if (!mounted) return;
       AppToast.showText(
         context,
-        'Conexión exitosa con "${ping.deviceName}"',
+        'Conectado a "${node.deviceName}" — Abriendo Modo Nexus',
         icon: Icons.check_circle_rounded,
       );
-      _openRemoteLibraryModal(
-        nodeName: ping.deviceName,
-        client: client,
-      );
+      AppNavigationCoordinator.instance.navigateToNexusWithNode(context, node);
     } catch (e) {
       if (!mounted) return;
       AppToast.showText(
@@ -232,6 +241,7 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
         icon: Icons.error_outline_rounded,
       );
     } finally {
+      customClient?.close();
       if (mounted) setState(() => _isManualConnecting = false);
     }
   }

@@ -95,6 +95,8 @@ void main() {
       expect(json['status'], 'ok');
       expect(json['service'], 'orpheus-sync');
       expect(json['version'], '1.0.0');
+      expect(json['deviceId'], isA<String>());
+      expect((json['deviceId'] as String).isNotEmpty, isTrue);
       expect(json['deviceName'], 'Test-Orpheus-Machine');
       expect(json['platform'], isNotEmpty);
       expect(json['timestamp'], isNotNull);

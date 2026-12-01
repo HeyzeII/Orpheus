@@ -118,6 +118,7 @@ void main() {
           'status': 'ok',
           'service': 'orpheus-sync',
           'version': '1.0.0',
+          'deviceId': 'studio-desktop-id',
           'deviceName': 'Studio-Desktop',
           'platform': 'linux',
           'port': 50505,
@@ -136,10 +137,35 @@ void main() {
       expect(ping.isOk, isTrue);
       expect(ping.service, 'orpheus-sync');
       expect(ping.version, '1.0.0');
+      expect(ping.deviceId, 'studio-desktop-id');
       expect(ping.deviceName, 'Studio-Desktop');
       expect(ping.platform, 'linux');
       expect(ping.port, 50505);
       expect(ping.timestamp, DateTime.parse('2026-10-24T18:00:00.000Z'));
+    });
+
+    test('assigns deterministic fallback deviceId when legacy ping omits it', () async {
+      final mock = MockClient((request) async {
+        final payload = {
+          'status': 'ok',
+          'service': 'orpheus-sync',
+          'version': '1.0.0',
+          'deviceName': 'Legacy-Node',
+          'platform': 'android',
+          'port': 50505,
+        };
+        return http.Response(
+          jsonEncode(payload),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+
+      final client = LocalSyncClient(baseUrl: testBaseUrl, client: mock);
+      final ping = await client.pingNode();
+
+      expect(ping.isOk, isTrue);
+      expect(ping.deviceId, 'manual_192.168.1.50_50505');
     });
 
     test('throws LocalSyncClientException on HTTP non-200 response', () async {

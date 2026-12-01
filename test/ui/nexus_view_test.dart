@@ -8,6 +8,7 @@ import 'package:http/testing.dart';
 import 'package:orpheus/core/models/models.dart';
 import 'package:orpheus/core/network/local_sync_client.dart';
 import 'package:orpheus/core/network/orpheus_beacon_service.dart';
+import 'package:orpheus/core/services/app_navigation_coordinator.dart';
 import 'package:orpheus/core/services/sync_download_manager.dart';
 import 'package:orpheus/ui/views/nexus_view.dart';
 
@@ -321,6 +322,117 @@ void main() {
       expect(find.text('Reconectar'), findsOneWidget);
       // Catalog content is retained (graceful degradation)
       expect(find.text('Remote Song One'), findsOneWidget);
+    });
+
+    testWidgets('Connects manually via IP dialog from NexusView and loads full catalog',
+        (tester) async {
+      final manualBeacon = OrpheusBeaconService(
+        deviceId: 'local-test-device',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+
+      final mockHttp = MockClient((request) async {
+        if (request.url.path.contains('/api/v1/ping')) {
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'service': 'orpheus-sync',
+              'version': '1.0.0',
+              'deviceId': 'hotspot-node-42',
+              'deviceName': 'Pixel-Hotspot',
+              'platform': 'android',
+              'port': 50505,
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (request.url.path.contains('/api/v1/library')) {
+          return http.Response(
+            jsonEncode(sampleTracksJson),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NexusView(
+            beaconService: manualBeacon,
+            syncClientBuilder: (baseUrl) =>
+                LocalSyncClient(baseUrl: baseUrl, client: mockHttp),
+            downloadManager: downloadManager,
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      expect(find.text('No se detectaron dispositivos en red'), findsOneWidget);
+      expect(find.text('Conectar por IP'), findsOneWidget);
+
+      await tester.tap(find.text('Conectar por IP'));
+      await _settle(tester);
+
+      // Enter IP in dialog and submit
+      final ipInput = find.byType(TextField).first;
+      await tester.enterText(ipInput, '192.168.43.1');
+      await tester.pump();
+
+      await tester.tap(find.text('Conectar'));
+      await _settle(tester);
+
+      // Manual node is registered and full Nexus catalog is loaded
+      expect(manualBeacon.activeNodes.length, equals(1));
+      expect(manualBeacon.activeNodes.first.isManual, isTrue);
+      expect(find.text('Pixel-Hotspot'), findsOneWidget);
+      expect(find.text('Canciones'), findsOneWidget);
+      expect(find.text('Álbumes'), findsOneWidget);
+      expect(find.text('Remote Song One'), findsOneWidget);
+
+      await manualBeacon.dispose();
+    });
+
+    testWidgets('Selects pending manual node pushed via AppNavigationCoordinator',
+        (tester) async {
+      final manualNode = DiscoveredNode(
+        deviceId: 'manual-hotspot-id',
+        deviceName: 'Hotspot-Server',
+        platform: 'android',
+        port: 50505,
+        address: InternetAddress('192.168.43.1'),
+        version: '1.0.0',
+        lastSeen: DateTime.now(),
+        isManual: true,
+      );
+
+      final customBeacon = OrpheusBeaconService(
+        deviceId: 'local-test-device',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+      customBeacon.addOrUpdateNode(testNode);
+      customBeacon.addOrUpdateNode(manualNode);
+
+      AppNavigationCoordinator.instance.pendingNexusNode.value = manualNode;
+      final client = createMockClient(sampleTracksJson);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NexusView(
+            beaconService: customBeacon,
+            syncClient: client,
+            downloadManager: downloadManager,
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      expect(AppNavigationCoordinator.instance.pendingNexusNode.value, isNull);
+      expect(find.text('Hotspot-Server'), findsOneWidget);
+      expect(find.text('Remote Song One'), findsOneWidget);
+
+      await customBeacon.dispose();
     });
   });
 }

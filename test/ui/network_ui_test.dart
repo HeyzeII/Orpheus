@@ -1,14 +1,19 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:orpheus/core/models/models.dart';
 import 'package:orpheus/core/network/local_sync_client.dart';
 import 'package:orpheus/core/network/orpheus_beacon_service.dart';
+import 'package:orpheus/core/services/app_navigation_coordinator.dart';
 import 'package:orpheus/core/services/sync_download_manager.dart';
 import 'package:orpheus/features/network/presentation/nearby_devices_view.dart';
 import 'package:orpheus/features/network/presentation/sync_progress_panel.dart';
 import 'package:orpheus/ui/widgets/network_indicator_badge.dart';
+import 'package:orpheus/ui/widgets/sidebar.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -307,6 +312,76 @@ void main() {
       expect(find.byTooltip('Detener escaneo'), findsOneWidget);
 
       beaconService.stopListening();
+    });
+
+    testWidgets('Manual IP connection registers node and navigates to Modo Nexus',
+        (tester) async {
+      AppNavigationCoordinator.instance.currentDestination.value =
+          NavDestination.settings;
+      AppNavigationCoordinator.instance.pendingNexusNode.value = null;
+
+      final beaconService = OrpheusBeaconService(
+        deviceId: 'laptop-client-id',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+
+      final mockHttp = MockClient((request) async {
+        if (request.url.path == '/api/v1/ping') {
+          return http.Response(
+            jsonEncode({
+              'status': 'ok',
+              'service': 'orpheus-sync',
+              'version': '1.0.0',
+              'deviceId': 'phone-hotspot-id',
+              'deviceName': 'Hotspot-Phone',
+              'platform': 'android',
+              'port': 50505,
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NearbyDevicesView(
+            beaconService: beaconService,
+            autoStartScan: false,
+            syncClientBuilder: (baseUrl) =>
+                LocalSyncClient(baseUrl: baseUrl, client: mockHttp),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Enter hotspot gateway IP in the manual IP field (first TextField)
+      final ipField = find.byType(TextField).first;
+      await tester.enterText(ipField, '192.168.43.1');
+      await tester.pump();
+
+      final connectBtn = find.text('Conectar al Nodo');
+      await tester.ensureVisible(connectBtn);
+      await tester.tap(connectBtn);
+      await tester.pumpAndSettle();
+
+      expect(beaconService.activeNodes.length, equals(1));
+      expect(beaconService.activeNodes.first.deviceId, equals('phone-hotspot-id'));
+      expect(beaconService.activeNodes.first.isManual, isTrue);
+      expect(
+        AppNavigationCoordinator.instance.currentDestination.value,
+        equals(NavDestination.nexus),
+      );
+      expect(
+        AppNavigationCoordinator.instance.pendingNexusNode.value?.deviceId,
+        equals('phone-hotspot-id'),
+      );
+
+      await beaconService.dispose();
+      AppNavigationCoordinator.instance.pendingNexusNode.value = null;
+      AppNavigationCoordinator.instance.currentDestination.value =
+          NavDestination.home;
     });
   });
 }

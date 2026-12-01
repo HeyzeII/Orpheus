@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import '../../core/database/local_database.dart';
 import '../../core/models/track.dart';
 import '../../core/network/local_sync_client.dart';
+import '../../core/network/local_sync_server.dart';
 import '../../core/network/orpheus_beacon_service.dart';
+import '../../core/services/app_navigation_coordinator.dart';
 import '../../core/services/audio_player_service.dart';
 import '../../core/services/sync_download_manager.dart';
 import '../theme/app_theme.dart';
@@ -48,12 +50,14 @@ class NexusView extends StatefulWidget {
     super.key,
     this.beaconService,
     this.syncClient,
+    this.syncClientBuilder,
     this.database,
     this.downloadManager,
   });
 
   final OrpheusBeaconService? beaconService;
   final LocalSyncClient? syncClient;
+  final LocalSyncClient Function(String baseUrl)? syncClientBuilder;
   final LocalDatabase? database;
   final SyncDownloadManager? downloadManager;
 
@@ -115,16 +119,19 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
     _beaconSub = _beacon.onNodesChanged.listen(_onNodesChanged);
     _downloadSub = _downloadMgr.onTaskUpdated.listen((_) => _refreshLocalDownloadedIds());
     _dbSub = _db.watchTracks().listen((_) => _refreshLocalDownloadedIds());
+    AppNavigationCoordinator.instance.pendingNexusNode.addListener(_onPendingNexusNode);
 
     _refreshLocalDownloadedIds();
+    _consumePendingNexusNode();
 
-    if (_selectedNode != null) {
+    if (_selectedNode != null && !_isLoadingCatalog && _catalogTracks.isEmpty) {
       _loadCatalog();
     }
   }
 
   @override
   void dispose() {
+    AppNavigationCoordinator.instance.pendingNexusNode.removeListener(_onPendingNexusNode);
     _pulseCtrl.dispose();
     _beaconSub?.cancel();
     _downloadSub?.cancel();
@@ -133,22 +140,66 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
     super.dispose();
   }
 
+  void _onPendingNexusNode() {
+    if (!mounted) return;
+    _consumePendingNexusNode();
+  }
+
+  void _consumePendingNexusNode() {
+    final pending = AppNavigationCoordinator.instance.pendingNexusNode.value;
+    if (pending == null) return;
+
+    // Avoid hijacking isolated widget tests that inject a separate beaconService.
+    if (widget.beaconService != null &&
+        !_beacon.activeNodes.any(
+          (n) => n.deviceId == pending.deviceId || n.baseUrl == pending.baseUrl,
+        )) {
+      return;
+    }
+
+    AppNavigationCoordinator.instance.pendingNexusNode.value = null;
+    _nodes = _beacon.activeNodes;
+    _selectNode(pending, forceRefresh: true);
+  }
+
+  LocalSyncClient _createClientForNode(DiscoveredNode node) {
+    if (widget.syncClient != null) return widget.syncClient!;
+    if (widget.syncClientBuilder != null) {
+      return widget.syncClientBuilder!(node.baseUrl);
+    }
+    return LocalSyncClient.fromNode(node);
+  }
+
   void _onNodesChanged(List<DiscoveredNode> updatedNodes) {
     if (!mounted) return;
+    bool shouldLoad = false;
     setState(() {
       _nodes = updatedNodes;
 
       if (_selectedNode != null) {
-        final stillAlive = updatedNodes.any(
-          (n) => n.deviceId == _selectedNode!.deviceId || n.baseUrl == _selectedNode!.baseUrl,
+        final matching = updatedNodes.where(
+          (n) =>
+              n.deviceId == _selectedNode!.deviceId ||
+              n.baseUrl == _selectedNode!.baseUrl,
         );
-        _isNodeDisconnected = !stillAlive;
+        if (matching.isNotEmpty) {
+          _selectedNode = matching.first;
+          _isNodeDisconnected = false;
+          if (_catalogTracks.isEmpty && !_isLoadingCatalog) {
+            shouldLoad = true;
+          }
+        } else {
+          _isNodeDisconnected = true;
+        }
       } else if (updatedNodes.isNotEmpty) {
         _selectedNode = updatedNodes.first;
         _isNodeDisconnected = false;
-        _loadCatalog();
+        shouldLoad = true;
       }
     });
+    if (shouldLoad) {
+      _loadCatalog();
+    }
   }
 
   Future<void> _refreshLocalDownloadedIds() async {
@@ -174,8 +225,12 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
     return task?.status == SyncDownloadStatus.completed;
   }
 
-  Future<void> _selectNode(DiscoveredNode node) async {
-    if (_selectedNode?.deviceId == node.deviceId &&
+  Future<void> _selectNode(
+    DiscoveredNode node, {
+    bool forceRefresh = false,
+  }) async {
+    if (!forceRefresh &&
+        _selectedNode?.deviceId == node.deviceId &&
         _selectedNode?.baseUrl == node.baseUrl &&
         _catalogTracks.isNotEmpty &&
         !_isNodeDisconnected) {
@@ -187,15 +242,16 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
       _isNodeDisconnected = false;
     });
 
-    await _loadCatalog();
+    await _loadCatalog(forceRefresh: forceRefresh);
   }
 
   Future<void> _loadCatalog({bool forceRefresh = false}) async {
     if (_selectedNode == null) return;
 
-    final cacheKey = _selectedNode!.deviceId.isNotEmpty
-        ? _selectedNode!.deviceId
-        : _selectedNode!.baseUrl;
+    final targetNode = _selectedNode!;
+    final cacheKey = targetNode.deviceId.isNotEmpty
+        ? targetNode.deviceId
+        : targetNode.baseUrl;
 
     // Serve from cache if available and not a forced refresh.
     if (!forceRefresh && _catalogCache.containsKey(cacheKey)) {
@@ -216,11 +272,18 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
     });
 
     try {
-      final client = widget.syncClient ?? LocalSyncClient.fromNode(_selectedNode!);
+      final client = _createClientForNode(targetNode);
       final catalog = await client.fetchCatalog();
 
       _catalogCache[cacheKey] = catalog.tracks;
       _playlistCache[cacheKey] = catalog.playlists;
+
+      // Ensure a previously disconnected node is marked active again on recovery.
+      if (!_beacon.activeNodes.any(
+        (n) => n.deviceId == targetNode.deviceId || n.baseUrl == targetNode.baseUrl,
+      )) {
+        _beacon.addOrUpdateNode(targetNode.copyWith(lastSeen: DateTime.now()));
+      }
 
       if (mounted) {
         setState(() {
@@ -251,9 +314,29 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
     }
   }
 
+  Future<void> _showManualConnectDialog() async {
+    final node = await showDialog<DiscoveredNode>(
+      context: context,
+      builder: (ctx) => _ManualConnectDialog(
+        beacon: _beacon,
+        syncClient: widget.syncClient,
+        syncClientBuilder: widget.syncClientBuilder,
+      ),
+    );
+
+    if (node != null && mounted) {
+      AppToast.showText(
+        context,
+        'Conectado a "${node.deviceName}"',
+        icon: Icons.check_circle_rounded,
+      );
+      await _selectNode(node, forceRefresh: true);
+    }
+  }
+
   void _downloadTrack(Track track) {
     if (_selectedNode == null) return;
-    final client = widget.syncClient ?? LocalSyncClient.fromNode(_selectedNode!);
+    final client = _createClientForNode(_selectedNode!);
     _downloadMgr.enqueueTrack(track, client: client);
     AppToast.showText(
       context,
@@ -270,7 +353,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
       return;
     }
 
-    final client = widget.syncClient ?? LocalSyncClient.fromNode(_selectedNode!);
+    final client = _createClientForNode(_selectedNode!);
     _downloadMgr.enqueueTracks(toDownload, client: client);
     AppToast.showText(
       context,
@@ -535,6 +618,11 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
                 ),
               ),
               IconButton(
+                icon: const Icon(Icons.add_link_rounded, color: AppTheme.textSecondary, size: 22),
+                tooltip: 'Conectar por IP',
+                onPressed: _showManualConnectDialog,
+              ),
+              IconButton(
                 icon: const Icon(Icons.sync_rounded, color: AppTheme.textSecondary, size: 22),
                 tooltip: 'Buscar nuevos nodos',
                 onPressed: () {
@@ -654,6 +742,17 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
                         color: isSelected ? AppTheme.textPrimary : AppTheme.textSecondary,
                       ),
                     ),
+                    if (node.isManual) ...[
+                      const SizedBox(width: 5),
+                      Tooltip(
+                        message: 'Conexión manual (${node.baseUrl})',
+                        child: Icon(
+                          Icons.link_rounded,
+                          size: 13,
+                          color: isSelected ? AppTheme.accent : AppTheme.textHint,
+                        ),
+                      ),
+                    ],
                     const SizedBox(width: 6),
                     Container(
                       width: 6,
@@ -1073,22 +1172,43 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
               ),
             ),
             const SizedBox(height: 24),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.accent,
-                foregroundColor: AppTheme.bgDeep,
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              icon: const Icon(Icons.radar_rounded, size: 18),
-              label: const Text(
-                'Escanear Red Local',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              onPressed: () {
-                _beacon.resume();
-                _refreshLocalDownloadedIds();
-              },
+            Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              alignment: WrapAlignment.center,
+              children: [
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.accent,
+                    foregroundColor: AppTheme.bgDeep,
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  icon: const Icon(Icons.radar_rounded, size: 18),
+                  label: const Text(
+                    'Escanear Red Local',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  onPressed: () {
+                    _beacon.resume();
+                    _refreshLocalDownloadedIds();
+                  },
+                ),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppTheme.accent,
+                    side: BorderSide(color: AppTheme.accent.withValues(alpha: 0.65)),
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  icon: const Icon(Icons.link_rounded, size: 18),
+                  label: const Text(
+                    'Conectar por IP',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  onPressed: _showManualConnectDialog,
+                ),
+              ],
             ),
           ],
         ),
@@ -1535,7 +1655,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
                         onPressed: () {
                           Navigator.pop(context);
                           if (_selectedNode == null) return;
-                          final client = widget.syncClient ?? LocalSyncClient.fromNode(_selectedNode!);
+                          final client = _createClientForNode(_selectedNode!);
                           _downloadMgr.enqueueAlbum(album.albumName, _catalogTracks, client: client);
                           AppToast.showText(
                             this.context,
@@ -1737,7 +1857,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
                           onPressed: () {
                             Navigator.pop(ctx);
                             if (_selectedNode == null) return;
-                            final client = widget.syncClient ?? LocalSyncClient.fromNode(_selectedNode!);
+                            final client = _createClientForNode(_selectedNode!);
                             _downloadMgr.enqueueArtist(artist.artistName, _catalogTracks, client: client);
                             AppToast.showText(
                               this.context,
@@ -1853,7 +1973,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
             tooltip: 'Descargar playlist completa',
             onPressed: () {
               if (_selectedNode == null) return;
-              final client = widget.syncClient ?? LocalSyncClient.fromNode(_selectedNode!);
+              final client = _createClientForNode(_selectedNode!);
               _downloadMgr.enqueueRemotePlaylist(playlist, _catalogTracks, client: client);
               AppToast.showText(
                 context,
@@ -1970,7 +2090,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
                           onPressed: () {
                             Navigator.pop(ctx);
                             if (_selectedNode == null) return;
-                            final client = widget.syncClient ?? LocalSyncClient.fromNode(_selectedNode!);
+                            final client = _createClientForNode(_selectedNode!);
                             _downloadMgr.enqueueRemotePlaylist(playlist, _catalogTracks, client: client);
                             AppToast.showText(
                               this.context,
@@ -2167,6 +2287,237 @@ class _SkeletonTileState extends State<_SkeletonTile>
           );
         },
       ),
+    );
+  }
+}
+
+// ── Manual IP Connection Dialog ──────────────────────────────────────────────
+
+class _ManualConnectDialog extends StatefulWidget {
+  const _ManualConnectDialog({
+    required this.beacon,
+    this.syncClient,
+    this.syncClientBuilder,
+  });
+
+  final OrpheusBeaconService beacon;
+  final LocalSyncClient? syncClient;
+  final LocalSyncClient Function(String baseUrl)? syncClientBuilder;
+
+  @override
+  State<_ManualConnectDialog> createState() => _ManualConnectDialogState();
+}
+
+class _ManualConnectDialogState extends State<_ManualConnectDialog> {
+  final TextEditingController _ipController = TextEditingController();
+  final TextEditingController _portController =
+      TextEditingController(text: '${LocalSyncServer.kDefaultPort}');
+  bool _isConnecting = false;
+  String? _errorMessage;
+
+  @override
+  void dispose() {
+    _ipController.dispose();
+    _portController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final ip = _ipController.text.trim();
+    final portText = _portController.text.trim();
+    final port =
+        portText.isEmpty ? LocalSyncServer.kDefaultPort : int.tryParse(portText);
+
+    if (ip.isEmpty) {
+      setState(() => _errorMessage = 'Introduce una dirección IP o host válido.');
+      return;
+    }
+    if (port == null || port <= 0 || port > 65535) {
+      setState(() => _errorMessage = 'Introduce un puerto válido (1-65535).');
+      return;
+    }
+
+    setState(() {
+      _isConnecting = true;
+      _errorMessage = null;
+    });
+
+    final baseUrl = 'http://$ip:$port';
+    final builtClient =
+        widget.syncClient ?? widget.syncClientBuilder?.call(baseUrl);
+
+    try {
+      final node = await widget.beacon.connectManualNode(
+        ip,
+        port: port,
+        client: builtClient,
+      );
+      if (mounted) {
+        Navigator.of(context).pop(node);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isConnecting = false;
+          _errorMessage = 'No se pudo conectar con $baseUrl: $e';
+        });
+      }
+    } finally {
+      if (widget.syncClient == null) {
+        builtClient?.close();
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: AppTheme.bgSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: AppTheme.divider),
+      ),
+      title: const Row(
+        children: [
+          Icon(Icons.link_rounded, color: AppTheme.accent, size: 20),
+          SizedBox(width: 10),
+          Text(
+            'Conectar por IP',
+            style: TextStyle(
+              fontFamily: 'Inter',
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: AppTheme.textPrimary,
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Ingresa la dirección IP y puerto del servidor Orpheus (útil en redes hotspot o cuando el escaneo automático esté bloqueado).',
+              style: TextStyle(
+                fontFamily: 'Inter',
+                fontSize: 12,
+                color: AppTheme.textSecondary,
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: TextField(
+                    controller: _ipController,
+                    autofocus: true,
+                    enabled: !_isConnecting,
+                    onSubmitted: (_) => _submit(),
+                    style: const TextStyle(
+                      fontFamily: 'Inter',
+                      fontSize: 13,
+                      color: AppTheme.textPrimary,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: 'Dirección IP',
+                      hintText: 'Ej. 192.168.43.1',
+                      labelStyle: const TextStyle(color: AppTheme.textHint),
+                      hintStyle: const TextStyle(color: AppTheme.textHint),
+                      filled: true,
+                      fillColor: AppTheme.bgHover,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide.none,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 2,
+                  child: TextField(
+                    controller: _portController,
+                    enabled: !_isConnecting,
+                    keyboardType: TextInputType.number,
+                    onSubmitted: (_) => _submit(),
+                    style: const TextStyle(
+                      fontFamily: 'Inter',
+                      fontSize: 13,
+                      color: AppTheme.textPrimary,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: 'Puerto',
+                      labelStyle: const TextStyle(color: AppTheme.textHint),
+                      filled: true,
+                      fillColor: AppTheme.bgHover,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                        borderSide: BorderSide.none,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (_errorMessage != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _errorMessage!,
+                style: const TextStyle(
+                  fontFamily: 'Inter',
+                  fontSize: 11.5,
+                  color: Color(0xFFEF4444),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isConnecting ? null : () => Navigator.of(context).pop(),
+          child: const Text(
+            'Cancelar',
+            style: TextStyle(color: AppTheme.textSecondary),
+          ),
+        ),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppTheme.accent,
+            foregroundColor: AppTheme.bgDeep,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
+          ),
+          onPressed: _isConnecting ? null : _submit,
+          icon: _isConnecting
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: AppTheme.bgDeep,
+                  ),
+                )
+              : const Icon(Icons.link_rounded, size: 16),
+          label: Text(
+            _isConnecting ? 'Conectando...' : 'Conectar',
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+        ),
+      ],
     );
   }
 }

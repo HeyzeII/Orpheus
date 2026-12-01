@@ -13,6 +13,7 @@ import '../database/local_database.dart';
 import '../models/playlist.dart';
 import '../models/track.dart';
 import '../utils/debug_logger.dart';
+import 'orpheus_beacon_service.dart';
 
 /// Lightweight embedded HTTP server providing local network synchronization
 /// and real-time audio streaming for Orpheus.
@@ -29,6 +30,7 @@ class LocalSyncServer {
   final Future<Track?> Function(String trackId)? trackByIdProvider;
   final Future<List<Playlist>> Function()? playlistsProvider;
   final String? _customDeviceName;
+  final String? _customDeviceId;
 
   /// Default port for the Orpheus sync server.
   static const int kDefaultPort = 50505;
@@ -48,7 +50,9 @@ class LocalSyncServer {
     this.trackByIdProvider,
     this.playlistsProvider,
     String? deviceName,
-  }) : _customDeviceName = deviceName;
+    String? deviceId,
+  })  : _customDeviceName = deviceName,
+        _customDeviceId = deviceId;
 
   /// Global singleton instance.
   static final LocalSyncServer instance = LocalSyncServer();
@@ -66,6 +70,15 @@ class LocalSyncServer {
       return custom;
     }
     return Platform.localHostname;
+  }
+
+  /// Stable node identifier shared with [OrpheusBeaconService].
+  String get deviceId {
+    final custom = _customDeviceId;
+    if (custom != null && custom.trim().isNotEmpty) {
+      return custom;
+    }
+    return OrpheusBeaconService.instance.deviceId;
   }
 
   /// Protocol version.
@@ -185,6 +198,7 @@ class LocalSyncServer {
       'status': 'ok',
       'service': 'orpheus-sync',
       'version': version,
+      'deviceId': deviceId,
       'deviceName': deviceName,
       'platform': Platform.operatingSystem,
       'port': port,

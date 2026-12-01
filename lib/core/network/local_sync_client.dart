@@ -32,6 +32,7 @@ class NodePingResponse {
   final String status;
   final String service;
   final String version;
+  final String deviceId;
   final String deviceName;
   final String platform;
   final int port;
@@ -41,10 +42,17 @@ class NodePingResponse {
   /// Returns `true` if the node responded with healthy status and the Orpheus service identifier.
   bool get isOk => status == 'ok' && service == 'orpheus-sync';
 
+  /// Generates a deterministic fallback device ID for legacy nodes that omit `deviceId`.
+  static String fallbackDeviceId(String host, int port) {
+    final cleanHost = host.trim().isNotEmpty ? host.trim() : 'unknown';
+    return 'manual_${cleanHost}_$port';
+  }
+
   NodePingResponse({
     required this.status,
     required this.service,
     required this.version,
+    this.deviceId = '',
     required this.deviceName,
     required this.platform,
     required this.port,
@@ -52,14 +60,29 @@ class NodePingResponse {
     this.raw = const {},
   });
 
-  factory NodePingResponse.fromJson(Map<String, dynamic> json) {
+  factory NodePingResponse.fromJson(
+    Map<String, dynamic> json, {
+    String? fallbackHost,
+    int? fallbackPort,
+  }) {
+    final parsedPort =
+        (json['port'] as num?)?.toInt() ?? fallbackPort ?? LocalSyncServer.kDefaultPort;
+    final rawDeviceId =
+        (json['deviceId'] as String?) ?? (json['device_id'] as String?) ?? '';
+    final resolvedDeviceId = rawDeviceId.trim().isNotEmpty
+        ? rawDeviceId.trim()
+        : (fallbackHost != null && fallbackHost.trim().isNotEmpty
+            ? fallbackDeviceId(fallbackHost, fallbackPort ?? parsedPort)
+            : '');
+
     return NodePingResponse(
       status: (json['status'] as String?) ?? '',
       service: (json['service'] as String?) ?? '',
       version: (json['version'] as String?) ?? '',
+      deviceId: resolvedDeviceId,
       deviceName: (json['deviceName'] as String?) ?? '',
       platform: (json['platform'] as String?) ?? '',
-      port: (json['port'] as int?) ?? LocalSyncServer.kDefaultPort,
+      port: parsedPort,
       timestamp: json['timestamp'] != null
           ? DateTime.tryParse(json['timestamp'] as String)
           : null,
@@ -71,6 +94,7 @@ class NodePingResponse {
         'status': status,
         'service': service,
         'version': version,
+        'deviceId': deviceId,
         'deviceName': deviceName,
         'platform': platform,
         'port': port,
@@ -281,7 +305,12 @@ class LocalSyncClient {
         throw LocalSyncClientException('Malformed ping JSON response: expected Map');
       }
 
-      return NodePingResponse.fromJson(decoded);
+      final parsedPort = uri.hasPort ? uri.port : LocalSyncServer.kDefaultPort;
+      return NodePingResponse.fromJson(
+        decoded,
+        fallbackHost: uri.host,
+        fallbackPort: parsedPort,
+      );
     } on LocalSyncClientException {
       rethrow;
     } on TimeoutException catch (e) {

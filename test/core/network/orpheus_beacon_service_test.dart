@@ -2,6 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:orpheus/core/network/local_sync_client.dart';
 import 'package:orpheus/core/network/orpheus_beacon_service.dart';
 
 void main() {
@@ -287,6 +290,174 @@ void main() {
       await service.dispose();
       expect(service.isListening, isFalse);
       expect(service.isAnnouncing, isFalse);
+    });
+
+    test('deduplicates manual fallback node when UDP beacon arrives with canonical deviceId', () async {
+      final service = OrpheusBeaconService(
+        deviceId: 'local-client-id',
+        deviceName: 'Client',
+        platform: 'macos',
+      );
+
+      await service.startListening(
+        beaconPort: testPort + 4,
+        bindAddress: InternetAddress.loopbackIPv4,
+      );
+
+      // Register a manual node with legacy fallback deviceId at 127.0.0.1:50505
+      service.addOrUpdateNode(
+        DiscoveredNode(
+          deviceId: 'manual_127.0.0.1_50505',
+          deviceName: 'Phone-Hotspot',
+          platform: 'android',
+          port: 50505,
+          address: InternetAddress.loopbackIPv4,
+          version: '1.0.0',
+          lastSeen: DateTime.now(),
+          isManual: true,
+        ),
+      );
+      expect(service.activeNodes.length, equals(1));
+
+      // Now receive a UDP beacon from 127.0.0.1 advertising port 50505 with real device_id
+      final peerPayload = jsonEncode({
+        'service': 'orpheus-sync',
+        'version': '1.0.0',
+        'device_id': 'real-phone-uuid-999',
+        'device_name': 'Phone-Hotspot',
+        'platform': 'android',
+        'port': 50505,
+      });
+
+      final sender = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      sender.send(
+        utf8.encode(peerPayload),
+        InternetAddress.loopbackIPv4,
+        testPort + 4,
+      );
+      sender.close();
+
+      await service.onNodeDiscovered.first;
+
+      expect(service.activeNodes.length, equals(1));
+      expect(service.activeNodes.first.deviceId, equals('real-phone-uuid-999'));
+      expect(service.activeNodes.first.isManual, isTrue);
+
+      await service.dispose();
+    });
+
+    test('manual node does not expire from UDP timeout and uses HTTP keep-alive', () async {
+      bool shouldFailPing = false;
+      int pingCount = 0;
+
+      final service = OrpheusBeaconService(
+        deviceId: 'local-laptop-id',
+        manualKeepAliveInterval: const Duration(hours: 1),
+        maxManualPingFailures: 3,
+        manualPingProbe: (node) async {
+          pingCount++;
+          if (shouldFailPing) {
+            throw LocalSyncClientException('Connection refused');
+          }
+          return NodePingResponse(
+            status: 'ok',
+            service: 'orpheus-sync',
+            version: '1.0.0',
+            deviceId: node.deviceId,
+            deviceName: node.deviceName,
+            platform: node.platform,
+            port: node.port,
+          );
+        },
+      );
+
+      await service.startListening(
+        beaconPort: testPort + 5,
+        bindAddress: InternetAddress.loopbackIPv4,
+        nodeTimeout: const Duration(milliseconds: 100),
+      );
+
+      final initialSeen = DateTime.now().subtract(const Duration(seconds: 30));
+      service.addOrUpdateNode(
+        DiscoveredNode(
+          deviceId: 'hotspot-phone-id',
+          deviceName: 'Hotspot-Phone',
+          platform: 'android',
+          port: 50505,
+          address: InternetAddress('192.168.43.1'),
+          version: '1.0.0',
+          lastSeen: initialSeen,
+          isManual: true,
+        ),
+      );
+
+      // Wait past UDP expiration sweep interval (2s)
+      await Future<void>.delayed(const Duration(milliseconds: 2200));
+
+      // Manual node must still be active despite stale UDP lastSeen
+      expect(service.activeNodes.length, equals(1));
+
+      // Healthy keep-alive refreshes lastSeen
+      await service.checkManualNodesHealthNow();
+      expect(pingCount, equals(1));
+      expect(service.activeNodes.length, equals(1));
+      expect(service.activeNodes.first.lastSeen.isAfter(initialSeen), isTrue);
+
+      // 2 consecutive failures keep node alive; 3rd removes it and emits change
+      shouldFailPing = true;
+      await service.checkManualNodesHealthNow();
+      await service.checkManualNodesHealthNow();
+      expect(service.activeNodes.length, equals(1));
+
+      final emptyEvent = service.onNodesChanged.firstWhere((nodes) => nodes.isEmpty);
+      await service.checkManualNodesHealthNow();
+      await emptyEvent.timeout(const Duration(seconds: 1));
+      expect(service.activeNodes, isEmpty);
+
+      await service.dispose();
+    });
+
+    test('connectManualNode validates /api/v1/ping and registers manual node', () async {
+      final service = OrpheusBeaconService(
+        deviceId: 'laptop-node',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+
+      final mockHttp = MockClient((request) async {
+        expect(request.url.path, '/api/v1/ping');
+        return http.Response(
+          jsonEncode({
+            'status': 'ok',
+            'service': 'orpheus-sync',
+            'version': '1.0.0',
+            'deviceId': 'pixel-hotspot-01',
+            'deviceName': 'Pixel-8-Hotspot',
+            'platform': 'android',
+            'port': 50505,
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+
+      final client = LocalSyncClient(
+        baseUrl: 'http://192.168.43.1:50505',
+        client: mockHttp,
+      );
+
+      final connected = await service.connectManualNode(
+        '192.168.43.1',
+        port: 50505,
+        client: client,
+      );
+
+      expect(connected.deviceId, equals('pixel-hotspot-01'));
+      expect(connected.deviceName, equals('Pixel-8-Hotspot'));
+      expect(connected.isManual, isTrue);
+      expect(connected.baseUrl, equals('http://192.168.43.1:50505'));
+      expect(service.activeNodes.length, equals(1));
+
+      await service.dispose();
     });
   });
 }
