@@ -10,6 +10,7 @@ import 'package:orpheus/core/network/local_sync_client.dart';
 import 'package:orpheus/core/network/orpheus_beacon_service.dart';
 import 'package:orpheus/core/services/app_navigation_coordinator.dart';
 import 'package:orpheus/core/services/sync_download_manager.dart';
+import 'package:orpheus/features/network/presentation/nearby_devices_view.dart';
 import 'package:orpheus/ui/views/nexus_view.dart';
 
 // ---------------------------------------------------------------------------
@@ -433,6 +434,59 @@ void main() {
       expect(find.text('Remote Song One'), findsOneWidget);
 
       await customBeacon.dispose();
+    });
+
+    testWidgets('Closing NearbyDevicesView does not stop UDP listening for active NexusView',
+        (tester) async {
+      final sharedBeacon = OrpheusBeaconService(
+        deviceId: 'shared-listener-device',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+      final navKey = GlobalKey<NavigatorState>();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navKey,
+          home: NexusView(
+            beaconService: sharedBeacon,
+            downloadManager: downloadManager,
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      expect(sharedBeacon.isListening, isTrue);
+      expect(sharedBeacon.listenerRefCount, equals(1));
+
+      // Push NearbyDevicesView on top of NexusView
+      navKey.currentState!.push(
+        MaterialPageRoute<void>(
+          builder: (_) => NearbyDevicesView(
+            beaconService: sharedBeacon,
+            autoStartScan: true,
+          ),
+        ),
+      );
+      await _settle(tester);
+
+      expect(sharedBeacon.isListening, isTrue);
+      expect(sharedBeacon.listenerRefCount, equals(2));
+
+      // Pop NearbyDevicesView while NexusView remains mounted underneath
+      navKey.currentState!.pop();
+      await _settle(tester);
+
+      expect(sharedBeacon.listenerRefCount, equals(1));
+      expect(sharedBeacon.isListening, isTrue);
+
+      // Unmount NexusView: listening cleanly stops
+      await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
+      await tester.pump();
+
+      expect(sharedBeacon.listenerRefCount, equals(0));
+      expect(sharedBeacon.isListening, isFalse);
+
+      await sharedBeacon.dispose();
     });
   });
 }

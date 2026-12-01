@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -21,11 +22,13 @@ class NearbyDevicesView extends StatefulWidget {
     this.beaconService,
     this.autoStartScan = true,
     this.syncClientBuilder,
+    this.localIpsOverride,
   });
 
   final OrpheusBeaconService? beaconService;
   final bool autoStartScan;
   final LocalSyncClient Function(String baseUrl)? syncClientBuilder;
+  final List<String>? localIpsOverride;
 
   @override
   State<NearbyDevicesView> createState() => _NearbyDevicesViewState();
@@ -34,12 +37,15 @@ class NearbyDevicesView extends StatefulWidget {
 class _NearbyDevicesViewState extends State<NearbyDevicesView> {
   late final OrpheusBeaconService _beacon;
   StreamSubscription<List<DiscoveredNode>>? _nodesSub;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
   List<DiscoveredNode> _nodes = [];
   bool _isScanning = false;
+  bool _holdsListeningLease = false;
   List<String> _localIps = [];
+  bool _showAllLocalIps = false;
   bool _isServerToggling = false;
 
-  final TextEditingController _ipController = TextEditingController(text: '192.168.1.');
+  final TextEditingController _ipController = TextEditingController();
   final TextEditingController _portController = TextEditingController(text: '50505');
   bool _isManualConnecting = false;
 
@@ -50,6 +56,7 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
     _nodes = _beacon.activeNodes;
     LocalSyncServer.instance.isRunningNotifier.addListener(_onServerStateChanged);
     _initLocalServicesAndIps();
+    _listenToConnectivityChanges();
 
     if (widget.autoStartScan) {
       _startScan();
@@ -64,6 +71,27 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
     }
   }
 
+  Future<List<String>> _resolveLocalIps() async {
+    if (widget.localIpsOverride != null) {
+      return LocalSyncServer.prioritizeLocalIpAddresses(widget.localIpsOverride!);
+    }
+    return LocalSyncServer.getLocalIpAddresses();
+  }
+
+  void _listenToConnectivityChanges() {
+    try {
+      _connectivitySub = Connectivity().onConnectivityChanged.listen(
+        (_) async {
+          final ips = await _resolveLocalIps();
+          if (mounted) {
+            setState(() => _localIps = ips);
+          }
+        },
+        onError: (_) {},
+      );
+    } catch (_) {}
+  }
+
   void _onServerStateChanged() {
     if (mounted) {
       setState(() {});
@@ -71,7 +99,7 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
   }
 
   Future<void> _initLocalServicesAndIps() async {
-    final ips = await LocalSyncServer.getLocalIpAddresses();
+    final ips = await _resolveLocalIps();
     if (!LocalSyncServer.instance.isRunning) {
       try {
         await LocalSyncServer.instance.start();
@@ -99,7 +127,7 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
       } else {
         await LocalSyncServer.instance.start();
         await _beacon.startAnnouncing();
-        final ips = await LocalSyncServer.getLocalIpAddresses();
+        final ips = await _resolveLocalIps();
         if (mounted) {
           setState(() => _localIps = ips);
           AppToast.showText(
@@ -125,7 +153,7 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
   }
 
   Future<void> _refreshAll() async {
-    final ips = await LocalSyncServer.getLocalIpAddresses();
+    final ips = await _resolveLocalIps();
     if (!LocalSyncServer.instance.isRunning) {
       try {
         await LocalSyncServer.instance.start();
@@ -135,6 +163,8 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
       try {
         await _beacon.startAnnouncing();
       } catch (_) {}
+    } else {
+      unawaited(_beacon.sendBeaconNow());
     }
     if (mounted) {
       setState(() {
@@ -146,9 +176,11 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
 
   @override
   void dispose() {
+    _connectivitySub?.cancel();
     LocalSyncServer.instance.isRunningNotifier.removeListener(_onServerStateChanged);
-    if (_isScanning) {
-      _beacon.stopListening();
+    if (_holdsListeningLease) {
+      _beacon.releaseListening();
+      _holdsListeningLease = false;
     }
     _nodesSub?.cancel();
     _ipController.dispose();
@@ -159,7 +191,15 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
   Future<void> _startScan() async {
     setState(() => _isScanning = true);
     try {
-      await _beacon.startListening();
+      if (!_holdsListeningLease) {
+        _holdsListeningLease = true;
+        await _beacon.acquireListening();
+      } else if (!_beacon.isListening) {
+        await _beacon.startListening();
+      }
+      if (_beacon.isAnnouncing) {
+        unawaited(_beacon.sendBeaconNow());
+      }
       _nodesSub?.cancel();
       _nodesSub = _beacon.onNodesChanged.listen((updatedNodes) {
         if (mounted) {
@@ -168,12 +208,17 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
           });
         }
       });
-    } catch (_) {}
+    } catch (_) {
+      _holdsListeningLease = false;
+    }
   }
 
   Future<void> _toggleScan() async {
     if (_isScanning) {
-      _beacon.stopListening();
+      if (_holdsListeningLease) {
+        _beacon.releaseListening();
+        _holdsListeningLease = false;
+      }
       setState(() => _isScanning = false);
     } else {
       await _startScan();
@@ -358,6 +403,34 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
     );
   }
 
+  void _copyUrl(String url) {
+    Clipboard.setData(ClipboardData(text: url));
+    AppToast.showText(
+      context,
+      'URL copiada: $url',
+      icon: Icons.check_circle_rounded,
+    );
+  }
+
+  List<String> _suggestedSubnetPrefixes() {
+    final prefixes = <String>{};
+    for (final ip in _localIps) {
+      final parts = ip.split('.');
+      if (parts.length == 4) {
+        prefixes.add('${parts[0]}.${parts[1]}.${parts[2]}.');
+      }
+    }
+    return prefixes.take(3).toList();
+  }
+
+  String _suggestedIpHint() {
+    final prefixes = _suggestedSubnetPrefixes();
+    if (prefixes.isNotEmpty) {
+      return 'Ej. ${prefixes.first}1';
+    }
+    return 'Ej. 192.168.43.1';
+  }
+
   Widget _buildLocalNodeCard() {
     final server = LocalSyncServer.instance;
     final isRunning = server.isRunning;
@@ -494,15 +567,36 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
                     ),
                   ),
                   if (_localIps.length > 1) ...[
-                    Text(
-                      '+${_localIps.length - 1}',
-                      style: const TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 11,
-                        color: AppTheme.textHint,
+                    InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => setState(() => _showAllLocalIps = !_showAllLocalIps),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '+${_localIps.length - 1}',
+                              style: const TextStyle(
+                                fontFamily: 'Inter',
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.accent,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              _showAllLocalIps
+                                  ? Icons.expand_less_rounded
+                                  : Icons.expand_more_rounded,
+                              size: 14,
+                              color: AppTheme.accent,
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 4),
                   ],
                   IconButton(
                     icon: const Icon(Icons.copy_rounded, size: 16, color: AppTheme.textSecondary),
@@ -510,18 +604,80 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
                     splashRadius: 18,
                     constraints: const BoxConstraints(),
                     padding: const EdgeInsets.all(4),
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(text: serverUrl));
-                      AppToast.showText(
-                        context,
-                        'URL copiada: $serverUrl',
-                        icon: Icons.check_circle_rounded,
-                      );
-                    },
+                    onPressed: () => _copyUrl(serverUrl),
                   ),
                 ],
               ),
             ),
+            if (_showAllLocalIps && _localIps.length > 1) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: AppTheme.bgDeep.withValues(alpha: 0.7),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppTheme.divider.withValues(alpha: 0.4)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 4),
+                      child: Text(
+                        'Todas las interfaces detectadas',
+                        style: TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.textHint,
+                        ),
+                      ),
+                    ),
+                    for (final ip in _localIps.skip(1))
+                      Builder(
+                        builder: (context) {
+                          final altUrl = 'http://$ip:${server.port}';
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.subdirectory_arrow_right_rounded,
+                                  size: 14,
+                                  color: AppTheme.textHint,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Text(
+                                    altUrl,
+                                    style: const TextStyle(
+                                      fontFamily: 'JetBrainsMono',
+                                      fontSize: 11.5,
+                                      color: AppTheme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.copy_rounded,
+                                    size: 14,
+                                    color: AppTheme.textSecondary,
+                                  ),
+                                  tooltip: 'Copiar $altUrl',
+                                  splashRadius: 16,
+                                  constraints: const BoxConstraints(),
+                                  padding: const EdgeInsets.all(4),
+                                  onPressed: () => _copyUrl(altUrl),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                  ],
+                ),
+              ),
+            ],
           ],
         ],
       ),
@@ -700,7 +856,9 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
                   ),
                   decoration: InputDecoration(
                     labelText: 'Dirección IP',
+                    hintText: _suggestedIpHint(),
                     labelStyle: const TextStyle(color: AppTheme.textHint),
+                    hintStyle: const TextStyle(color: AppTheme.textHint),
                     filled: true,
                     fillColor: AppTheme.bgHover,
                     border: OutlineInputBorder(
@@ -743,6 +901,35 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
               ),
             ],
           ),
+          if (_suggestedSubnetPrefixes().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final prefix in _suggestedSubnetPrefixes())
+                  ActionChip(
+                    label: Text(
+                      prefix,
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 11,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                    backgroundColor: AppTheme.bgHover,
+                    side: BorderSide(color: AppTheme.divider.withValues(alpha: 0.6)),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      _ipController.text = prefix;
+                      _ipController.selection = TextSelection.collapsed(
+                        offset: prefix.length,
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 12),
           ElevatedButton.icon(
             onPressed: _isManualConnecting ? null : _connectManualIp,

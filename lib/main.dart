@@ -117,6 +117,7 @@ Future<void> runOrpheusStartupSequence() async {
         if (!OrpheusBeaconService.instance.isAnnouncing) {
           await OrpheusBeaconService.instance.startAnnouncing();
         }
+        OrpheusBeaconService.instance.startConnectivityMonitoring();
       } catch (e) {
         DebugLogger.log('Startup notice: LAN server auto-start failed: $e');
       }

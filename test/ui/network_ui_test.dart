@@ -2,11 +2,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:orpheus/core/models/models.dart';
 import 'package:orpheus/core/network/local_sync_client.dart';
+import 'package:orpheus/core/network/local_sync_server.dart';
 import 'package:orpheus/core/network/orpheus_beacon_service.dart';
 import 'package:orpheus/core/services/app_navigation_coordinator.dart';
 import 'package:orpheus/core/services/sync_download_manager.dart';
@@ -382,6 +384,85 @@ void main() {
       AppNavigationCoordinator.instance.pendingNexusNode.value = null;
       AppNavigationCoordinator.instance.currentDestination.value =
           NavDestination.home;
+    });
+
+    testWidgets('Prioritizes LAN IP, expands all local IPs, copies alt URL, and fills subnet chip',
+        (tester) async {
+      String? copiedText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          final args = call.arguments as Map<dynamic, dynamic>;
+          copiedText = args['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(() async {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+        await LocalSyncServer.instance.stop();
+      });
+
+      final beaconService = OrpheusBeaconService(
+        deviceId: 'multi-ip-ui-device',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+
+      await tester.runAsync(() async {
+        if (!LocalSyncServer.instance.isRunning) {
+          await LocalSyncServer.instance.start(port: 0);
+        }
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NearbyDevicesView(
+            beaconService: beaconService,
+            autoStartScan: false,
+            localIpsOverride: const [
+              '100.64.0.12',
+              '192.168.43.1',
+              '172.20.10.1',
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final port = LocalSyncServer.instance.port;
+
+      // Primary URL must be the prioritized 192.168.43.1, not CGNAT 100.64.0.12
+      expect(find.text('http://192.168.43.1:$port'), findsOneWidget);
+      expect(find.text('+2'), findsOneWidget);
+      expect(find.text('http://172.20.10.1:$port'), findsNothing);
+
+      // Tap '+2' to expand all local interfaces
+      await tester.tap(find.text('+2'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Todas las interfaces detectadas'), findsOneWidget);
+      expect(find.text('http://172.20.10.1:$port'), findsOneWidget);
+      expect(find.text('http://100.64.0.12:$port'), findsOneWidget);
+
+      // Copy alternative URL
+      final altCopyBtn = find.byTooltip('Copiar http://172.20.10.1:$port');
+      expect(altCopyBtn, findsOneWidget);
+      await tester.tap(altCopyBtn);
+      await tester.pumpAndSettle();
+
+      expect(copiedText, equals('http://172.20.10.1:$port'));
+      expect(find.text('URL copiada: http://172.20.10.1:$port'), findsOneWidget);
+
+      // Tap suggested subnet chip to pre-fill IP field
+      final chip = find.text('192.168.43.');
+      await tester.scrollUntilVisible(chip, 200);
+      await tester.tap(chip);
+      await tester.pump();
+
+      final ipField = tester.widget<TextField>(find.byType(TextField).first);
+      expect(ipField.controller?.text, equals('192.168.43.'));
+
+      await beaconService.dispose();
     });
   });
 }

@@ -87,25 +87,122 @@ class LocalSyncServer {
   /// Reactive notifier for server running state changes.
   final ValueNotifier<bool> isRunningNotifier = ValueNotifier<bool>(false);
 
-  /// Returns non-loopback IPv4 addresses assigned to active network interfaces.
+  /// Returns non-loopback IPv4 addresses assigned to active network interfaces,
+  /// prioritized so LAN / Wi-Fi / Hotspot addresses (`192.168.x.x`,
+  /// `172.16-31.x.x`, `10.x.x.x`) appear before cellular/CGNAT (`100.64-127.x.x`),
+  /// virtual/VPN, or link-local (`169.254.x.x`) addresses.
   static Future<List<String>> getLocalIpAddresses() async {
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
-      final ips = <String>[];
-      for (final interface in interfaces) {
-        for (final addr in interface.addresses) {
-          if (!addr.isLoopback && addr.address.isNotEmpty) {
-            ips.add(addr.address);
-          }
-        }
-      }
-      return ips;
+      return prioritizeNetworkInterfaces(interfaces);
     } catch (_) {
       return [];
     }
+  }
+
+  /// Extracts, deduplicates, and sorts IPv4 addresses from [interfaces] by
+  /// LAN/Hotspot suitability, taking both IP range and interface name into account.
+  static List<String> prioritizeNetworkInterfaces(
+    List<NetworkInterface> interfaces,
+  ) {
+    final candidates = <({String ip, int score, int order})>[];
+    int order = 0;
+
+    for (final interface in interfaces) {
+      final ifaceName = interface.name.toLowerCase();
+      for (final addr in interface.addresses) {
+        if (addr.type != InternetAddressType.IPv4 || addr.isLoopback) {
+          continue;
+        }
+        final ip = addr.address.trim();
+        if (!_isValidNonLoopbackIpv4(ip)) continue;
+        candidates.add((
+          ip: ip,
+          score: _ipPriorityScore(ip, interfaceName: ifaceName),
+          order: order++,
+        ));
+      }
+    }
+
+    return _deduplicateSortedIps(candidates);
+  }
+
+  /// Prioritizes and deduplicates raw IPv4 strings by LAN/Hotspot suitability.
+  static List<String> prioritizeLocalIpAddresses(Iterable<String> ips) {
+    final candidates = <({String ip, int score, int order})>[];
+    int order = 0;
+
+    for (final raw in ips) {
+      final ip = raw.trim();
+      if (!_isValidNonLoopbackIpv4(ip)) continue;
+      candidates.add((
+        ip: ip,
+        score: _ipPriorityScore(ip),
+        order: order++,
+      ));
+    }
+
+    return _deduplicateSortedIps(candidates);
+  }
+
+  static List<String> _deduplicateSortedIps(
+    List<({String ip, int score, int order})> candidates,
+  ) {
+    candidates.sort((a, b) {
+      final scoreCmp = a.score.compareTo(b.score);
+      if (scoreCmp != 0) return scoreCmp;
+      return a.order.compareTo(b.order);
+    });
+
+    final seen = <String>{};
+    final result = <String>[];
+    for (final entry in candidates) {
+      if (seen.add(entry.ip)) {
+        result.add(entry.ip);
+      }
+    }
+    return result;
+  }
+
+  static bool _isValidNonLoopbackIpv4(String ip) {
+    if (ip.isEmpty) return false;
+    final parts = ip.split('.');
+    if (parts.length != 4) return false;
+    for (final part in parts) {
+      final octet = int.tryParse(part);
+      if (octet == null || octet < 0 || octet > 255) return false;
+    }
+    if (parts[0] == '127' || ip == '0.0.0.0') return false;
+    return true;
+  }
+
+  static int _ipPriorityScore(String ip, {String interfaceName = ''}) {
+    final parts = ip.split('.');
+    final o1 = int.parse(parts[0]);
+    final o2 = int.parse(parts[1]);
+
+    // Link-local (169.254.x.x) — lowest priority (no DHCP)
+    if (o1 == 169 && o2 == 254) return 400;
+
+    // Carrier-grade NAT (100.64.0.0/10) — typical cellular / Tailscale
+    if (o1 == 100 && o2 >= 64 && o2 <= 127) return 300;
+
+    final isVirtualOrCellularIface = interfaceName.isNotEmpty &&
+        RegExp(
+          r'^(rmnet|ccmni|pdp_ip|tun|utun|tap|wg|tailscale|ppp|docker|veth|virbr|vmnet|vboxnet|br-)',
+        ).hasMatch(interfaceName);
+
+    if (isVirtualOrCellularIface) return 250;
+
+    // Preferred RFC1918 LAN / Wi-Fi / Hotspot ranges
+    if (o1 == 192 && o2 == 168) return 10;
+    if (o1 == 172 && o2 >= 16 && o2 <= 31) return 20;
+    if (o1 == 10) return 30;
+
+    return 100;
   }
 
   /// Starts the HTTP server on [port]. If port is 0, an ephemeral port is assigned.

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 
 import '../utils/debug_logger.dart';
@@ -159,13 +160,26 @@ class OrpheusBeaconService {
   final Duration manualKeepAliveInterval;
   final int maxManualPingFailures;
   final Future<NodePingResponse> Function(DiscoveredNode node)? manualPingProbe;
+  final Future<List<NetworkInterface>> Function()? interfaceProvider;
 
   RawDatagramSocket? _broadcastSocket;
+  final Map<String, RawDatagramSocket> _interfaceBroadcastSockets = {};
   RawDatagramSocket? _listeningSocket;
 
   Timer? _announcementTimer;
   Timer? _expirationTimer;
   Timer? _manualKeepAliveTimer;
+  Timer? _connectivityDebounceTimer;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+
+  int _activeAnnouncePort = kDefaultBeaconPort;
+  Duration _activeAnnounceInterval = kDefaultBeaconInterval;
+  InternetAddress? _explicitBroadcastAddress;
+
+  int _activeListenPort = kDefaultBeaconPort;
+  Duration _activeNodeTimeout = kDefaultNodeTimeout;
+  InternetAddress? _activeListenBindAddress;
+  int _listenerRefCount = 0;
 
   bool _isAnnouncing = false;
   bool _isListening = false;
@@ -192,6 +206,7 @@ class OrpheusBeaconService {
     this.manualKeepAliveInterval = kDefaultManualKeepAliveInterval,
     this.maxManualPingFailures = kDefaultMaxManualPingFailures,
     this.manualPingProbe,
+    this.interfaceProvider,
   })  : deviceId = deviceId ?? _generateRandomDeviceId(),
         _customDeviceName = deviceName ?? '',
         _customPlatform = platform ?? '';
@@ -225,6 +240,9 @@ class OrpheusBeaconService {
   /// Whether UDP discovery listener is actively running.
   bool get isListening => _isListening;
 
+  /// Number of active UI/service consumers holding a listening lease.
+  int get listenerRefCount => _listenerRefCount;
+
   /// Stream of newly discovered or refreshed nodes.
   Stream<DiscoveredNode> get onNodeDiscovered =>
       _nodeDiscoveredController.stream;
@@ -237,15 +255,67 @@ class OrpheusBeaconService {
   List<DiscoveredNode> get activeNodes =>
       List<DiscoveredNode>.unmodifiable(_activeNodes.values);
 
+  // ── Subnet & Interface Helpers ───────────────────────────────────────────
+
+  /// Extracts non-loopback, non-link-local IPv4 address strings from [interfaces],
+  /// ordered by LAN/Hotspot priority via [LocalSyncServer.prioritizeNetworkInterfaces].
+  static List<String> extractUsableIpv4Addresses(
+    List<NetworkInterface> interfaces,
+  ) {
+    return LocalSyncServer.prioritizeNetworkInterfaces(interfaces)
+        .where((ip) => !ip.startsWith('169.254.'))
+        .toList();
+  }
+
+  /// Computes `/24` directed broadcast addresses for each IPv4 in [ipv4Addresses],
+  /// optionally appending `255.255.255.255` without duplicates.
+  static List<InternetAddress> computeSubnetBroadcastTargets(
+    List<String> ipv4Addresses, {
+    bool includeGlobalBroadcast = true,
+  }) {
+    final targetStrings = <String>{};
+    for (final ip in ipv4Addresses) {
+      final broadcastIp = _directedBroadcastForIpv4(ip);
+      if (broadcastIp != null) {
+        targetStrings.add(broadcastIp);
+      }
+    }
+    if (includeGlobalBroadcast) {
+      targetStrings.add('255.255.255.255');
+    }
+    return targetStrings
+        .map((s) => InternetAddress.tryParse(s))
+        .whereType<InternetAddress>()
+        .toList();
+  }
+
+  static String? _directedBroadcastForIpv4(String ip) {
+    final parts = ip.trim().split('.');
+    if (parts.length != 4) return null;
+    for (final part in parts) {
+      final octet = int.tryParse(part);
+      if (octet == null || octet < 0 || octet > 255) return null;
+    }
+    if (parts[0] == '127' || (parts[0] == '169' && parts[1] == '254')) {
+      return null;
+    }
+    return '${parts[0]}.${parts[1]}.${parts[2]}.255';
+  }
+
   // ── Announcement Mode (Host / Desktop) ───────────────────────────────────
 
-  /// Starts emitting periodic UDP beacon packets to [broadcastAddress] on [beaconPort].
+  /// Starts emitting periodic UDP beacon packets across active LAN/hotspot
+  /// interfaces on [beaconPort] (or to [broadcastAddress] when specified).
   Future<void> startAnnouncing({
     int beaconPort = kDefaultBeaconPort,
     Duration interval = kDefaultBeaconInterval,
     InternetAddress? broadcastAddress,
   }) async {
     if (_isAnnouncing) return;
+
+    _activeAnnouncePort = beaconPort;
+    _activeAnnounceInterval = interval;
+    _explicitBroadcastAddress = broadcastAddress;
 
     try {
       _broadcastSocket ??= await RawDatagramSocket.bind(
@@ -261,15 +331,13 @@ class OrpheusBeaconService {
         'OrpheusBeaconService: Started announcing as "$deviceName" ($deviceId) on port $beaconPort',
       );
 
-      final targetAddress = broadcastAddress ?? InternetAddress('255.255.255.255');
-
-      // Send initial broadcast immediately
-      _sendBeacon(targetAddress, beaconPort);
+      // Send initial broadcast burst immediately
+      await _sendBeaconBurst(beaconPort);
 
       // Schedule periodic broadcasts
       _announcementTimer?.cancel();
       _announcementTimer = Timer.periodic(interval, (_) {
-        _sendBeacon(targetAddress, beaconPort);
+        unawaited(_sendBeaconBurst(beaconPort));
       });
     } catch (e, stack) {
       DebugLogger.log('OrpheusBeaconService: Failed to start announcing: $e\n$stack');
@@ -278,43 +346,186 @@ class OrpheusBeaconService {
     }
   }
 
-  /// Stops emitting UDP announcements and releases the sender socket.
+  /// Sends an immediate beacon burst if announcing is active.
+  Future<void> sendBeaconNow() async {
+    if (!_isAnnouncing) return;
+    await _sendBeaconBurst(_activeAnnouncePort);
+  }
+
+  /// Stops emitting UDP announcements and releases all sender sockets.
   void stopAnnouncing() {
     _announcementTimer?.cancel();
     _announcementTimer = null;
     _isAnnouncing = false;
 
+    _closeBroadcastSockets();
+    DebugLogger.log('OrpheusBeaconService: Stopped announcing');
+  }
+
+  void _closeBroadcastSockets() {
     if (_broadcastSocket != null) {
       try {
         _broadcastSocket!.close();
       } catch (_) {}
       _broadcastSocket = null;
     }
-    DebugLogger.log('OrpheusBeaconService: Stopped announcing');
+    for (final socket in _interfaceBroadcastSockets.values) {
+      try {
+        socket.close();
+      } catch (_) {}
+    }
+    _interfaceBroadcastSockets.clear();
   }
 
-  /// Encodes and sends a single beacon packet.
-  void _sendBeacon(InternetAddress destination, int port) {
+  Uint8List _encodeBeaconPayload() {
+    final payload = {
+      'service': kServiceName,
+      'version': kProtocolVersion,
+      'device_id': deviceId,
+      'device_name': deviceName,
+      'platform': platformName,
+      'port': serverPort,
+    };
+    return Uint8List.fromList(utf8.encode(jsonEncode(payload)));
+  }
+
+  /// Sends beacons across all active IPv4 interfaces (directed `/24` subnet
+  /// broadcast + `255.255.255.255`) or to [_explicitBroadcastAddress] if set.
+  Future<void> _sendBeaconBurst(int port) async {
     if (!_isAnnouncing || _broadcastSocket == null) return;
 
-    try {
-      final payload = {
-        'service': kServiceName,
-        'version': kProtocolVersion,
-        'device_id': deviceId,
-        'device_name': deviceName,
-        'platform': platformName,
-        'port': serverPort,
-      };
+    final data = _encodeBeaconPayload();
 
-      final data = utf8.encode(jsonEncode(payload));
-      _broadcastSocket!.send(data, destination, port);
+    if (_explicitBroadcastAddress != null) {
+      _safeSocketSend(_broadcastSocket!, data, _explicitBroadcastAddress!, port);
+      return;
+    }
+
+    List<String> localIps = const [];
+    try {
+      final interfaces = await (interfaceProvider ??
+          () => NetworkInterface.list(
+                type: InternetAddressType.IPv4,
+                includeLoopback: false,
+              ))();
+      localIps = extractUsableIpv4Addresses(interfaces);
     } catch (e) {
-      DebugLogger.log('OrpheusBeaconService: Error sending beacon: $e');
+      DebugLogger.log('OrpheusBeaconService: Error enumerating interfaces: $e');
+    }
+
+    if (!_isAnnouncing || _broadcastSocket == null) return;
+
+    final targets = computeSubnetBroadcastTargets(localIps);
+    for (final target in targets) {
+      _safeSocketSend(_broadcastSocket!, data, target, port);
+    }
+
+    // Bind dedicated sender sockets per active IPv4 interface so multi-homed
+    // hosts (e.g. phone with cellular + hotspot AP) transmit out the AP/Wi-Fi
+    // interface instead of only the default route.
+    await _syncInterfaceBroadcastSockets(localIps);
+    if (!_isAnnouncing) return;
+
+    for (final entry in _interfaceBroadcastSockets.entries) {
+      final ifaceIp = entry.key;
+      final socket = entry.value;
+      final directedIp = _directedBroadcastForIpv4(ifaceIp);
+      if (directedIp != null) {
+        final addr = InternetAddress.tryParse(directedIp);
+        if (addr != null) {
+          _safeSocketSend(socket, data, addr, port);
+        }
+      }
+      _safeSocketSend(
+        socket,
+        data,
+        InternetAddress('255.255.255.255'),
+        port,
+      );
+    }
+  }
+
+  Future<void> _syncInterfaceBroadcastSockets(List<String> localIps) async {
+    final activeSet = localIps.toSet();
+    final staleKeys = _interfaceBroadcastSockets.keys
+        .where((ip) => !activeSet.contains(ip))
+        .toList();
+    for (final key in staleKeys) {
+      try {
+        _interfaceBroadcastSockets.remove(key)?.close();
+      } catch (_) {}
+    }
+
+    for (final ip in localIps) {
+      if (_interfaceBroadcastSockets.containsKey(ip)) continue;
+      final bindAddr = InternetAddress.tryParse(ip);
+      if (bindAddr == null) continue;
+      try {
+        final socket = await RawDatagramSocket.bind(
+          bindAddr,
+          0,
+          reuseAddress: true,
+          reusePort: true,
+        );
+        socket.broadcastEnabled = true;
+        if (_isAnnouncing) {
+          _interfaceBroadcastSockets[ip] = socket;
+        } else {
+          socket.close();
+        }
+      } catch (e) {
+        DebugLogger.log(
+          'OrpheusBeaconService: Skipping broadcast socket for $ip: $e',
+        );
+      }
+    }
+  }
+
+  void _safeSocketSend(
+    RawDatagramSocket socket,
+    List<int> data,
+    InternetAddress destination,
+    int port,
+  ) {
+    try {
+      socket.send(data, destination, port);
+    } catch (e) {
+      DebugLogger.log(
+        'OrpheusBeaconService: Error sending beacon to ${destination.address}:$port: $e',
+      );
     }
   }
 
   // ── Listening Mode (Client / Mobile) ─────────────────────────────────────
+
+  /// Acquires a shared listening lease and starts UDP listening if not active.
+  /// Pair with [releaseListening] so closing one UI screen does not stop
+  /// discovery for other active screens such as [NexusView].
+  Future<void> acquireListening({
+    int beaconPort = kDefaultBeaconPort,
+    Duration nodeTimeout = kDefaultNodeTimeout,
+    InternetAddress? bindAddress,
+  }) async {
+    _listenerRefCount++;
+    if (!_isListening) {
+      await startListening(
+        beaconPort: beaconPort,
+        nodeTimeout: nodeTimeout,
+        bindAddress: bindAddress,
+      );
+    }
+  }
+
+  /// Releases one shared listening lease and stops the UDP socket only when
+  /// no consumers remain.
+  void releaseListening() {
+    if (_listenerRefCount > 0) {
+      _listenerRefCount--;
+    }
+    if (_listenerRefCount == 0) {
+      stopListening(force: true);
+    }
+  }
 
   /// Starts listening for LAN beacon announcements on [beaconPort].
   Future<void> startListening({
@@ -322,6 +533,10 @@ class OrpheusBeaconService {
     Duration nodeTimeout = kDefaultNodeTimeout,
     InternetAddress? bindAddress,
   }) async {
+    _activeListenPort = beaconPort;
+    _activeNodeTimeout = nodeTimeout;
+    _activeListenBindAddress = bindAddress;
+
     if (_isListening) return;
 
     try {
@@ -339,7 +554,8 @@ class OrpheusBeaconService {
         'OrpheusBeaconService: Listening for peers on port $beaconPort',
       );
 
-      _listeningSocket!.listen(
+      final boundSocket = _listeningSocket!;
+      boundSocket.listen(
         (event) {
           if (event == RawSocketEvent.read) {
             _handleIncomingDatagram();
@@ -349,7 +565,9 @@ class OrpheusBeaconService {
           DebugLogger.log('OrpheusBeaconService: Socket listen error: $e');
         },
         onDone: () {
-          _isListening = false;
+          if (identical(_listeningSocket, boundSocket)) {
+            _isListening = false;
+          }
         },
         cancelOnError: false,
       );
@@ -367,18 +585,30 @@ class OrpheusBeaconService {
   }
 
   /// Stops listening for peers and releases the socket.
-  void stopListening() {
+  /// When [force] is `false` and multiple leases are active, decrements the
+  /// lease count without tearing down the shared socket.
+  void stopListening({bool force = false}) {
+    if (!force && _listenerRefCount > 1) {
+      _listenerRefCount--;
+      return;
+    }
+    _listenerRefCount = 0;
+    _closeListeningSocketOnly();
+    DebugLogger.log('OrpheusBeaconService: Stopped listening');
+  }
+
+  void _closeListeningSocketOnly() {
     _expirationTimer?.cancel();
     _expirationTimer = null;
     _isListening = false;
 
-    if (_listeningSocket != null) {
+    final socket = _listeningSocket;
+    _listeningSocket = null;
+    if (socket != null) {
       try {
-        _listeningSocket!.close();
+        socket.close();
       } catch (_) {}
-      _listeningSocket = null;
     }
-    DebugLogger.log('OrpheusBeaconService: Stopped listening');
   }
 
   /// Reads and processes available datagrams from the listening socket.
@@ -701,18 +931,94 @@ class OrpheusBeaconService {
     }
   }
 
+  // ── Connectivity Change Monitoring ────────────────────────────────────────
+
+  /// Subscribes to OS network/connectivity changes (with [debounce]) so UDP
+  /// broadcast and listening sockets are automatically rebound when a hotspot
+  /// or Wi-Fi network is toggled after app startup.
+  void startConnectivityMonitoring({
+    Stream<List<ConnectivityResult>>? connectivityStream,
+    Duration debounce = const Duration(milliseconds: 600),
+  }) {
+    if (_isDisposed) return;
+    _connectivitySub?.cancel();
+    final stream = connectivityStream ?? Connectivity().onConnectivityChanged;
+    _connectivitySub = stream.listen(
+      (results) {
+        if (_isDisposed) return;
+        final hasInterface = results.any((r) => r != ConnectivityResult.none);
+        if (!hasInterface) return;
+
+        _connectivityDebounceTimer?.cancel();
+        _connectivityDebounceTimer = Timer(debounce, () {
+          unawaited(refreshNetworkBindings());
+        });
+      },
+      onError: (e) {
+        DebugLogger.log('OrpheusBeaconService: Connectivity stream error: $e');
+      },
+    );
+  }
+
+  /// Stops listening to connectivity changes.
+  void stopConnectivityMonitoring() {
+    _connectivityDebounceTimer?.cancel();
+    _connectivityDebounceTimer = null;
+    _connectivitySub?.cancel();
+    _connectivitySub = null;
+  }
+
+  /// Re-binds active UDP sockets and sends a fresh beacon burst across all
+  /// currently active IPv4 interfaces.
+  Future<void> refreshNetworkBindings() async {
+    if (_isDisposed) return;
+
+    DebugLogger.log('OrpheusBeaconService: Refreshing UDP network bindings...');
+
+    if (_isAnnouncing) {
+      _closeBroadcastSockets();
+      _isAnnouncing = false;
+      try {
+        await startAnnouncing(
+          beaconPort: _activeAnnouncePort,
+          interval: _activeAnnounceInterval,
+          broadcastAddress: _explicitBroadcastAddress,
+        );
+      } catch (e) {
+        DebugLogger.log(
+          'OrpheusBeaconService: Failed to refresh announce sockets: $e',
+        );
+      }
+    }
+
+    if (_isListening || _listenerRefCount > 0) {
+      _closeListeningSocketOnly();
+      try {
+        await startListening(
+          beaconPort: _activeListenPort,
+          nodeTimeout: _activeNodeTimeout,
+          bindAddress: _activeListenBindAddress,
+        );
+      } catch (e) {
+        DebugLogger.log(
+          'OrpheusBeaconService: Failed to refresh listening socket: $e',
+        );
+      }
+    }
+  }
+
   // ── Lifecycle & Power Management ──────────────────────────────────────────
 
   /// Pauses advertising and discovery to conserve battery on mobile devices.
   void pause() {
     _wasAnnouncingBeforePause = _isAnnouncing;
-    _wasListeningBeforePause = _isListening;
+    _wasListeningBeforePause = _isListening || _listenerRefCount > 0;
 
     if (_isAnnouncing) {
       stopAnnouncing();
     }
     if (_isListening) {
-      stopListening();
+      _closeListeningSocketOnly();
     }
     _stopManualKeepAliveTimer();
     DebugLogger.log('OrpheusBeaconService: Paused');
@@ -720,16 +1026,25 @@ class OrpheusBeaconService {
 
   /// Resumes advertising and discovery if they were active before pausing.
   Future<void> resume({
-    int beaconPort = kDefaultBeaconPort,
-    Duration interval = kDefaultBeaconInterval,
-    Duration nodeTimeout = kDefaultNodeTimeout,
+    int? beaconPort,
+    Duration? interval,
+    Duration? nodeTimeout,
   }) async {
+    if (_isDisposed) return;
     DebugLogger.log('OrpheusBeaconService: Resuming...');
     if (_wasAnnouncingBeforePause) {
-      await startAnnouncing(beaconPort: beaconPort, interval: interval);
+      await startAnnouncing(
+        beaconPort: beaconPort ?? _activeAnnouncePort,
+        interval: interval ?? _activeAnnounceInterval,
+        broadcastAddress: _explicitBroadcastAddress,
+      );
     }
-    if (_wasListeningBeforePause) {
-      await startListening(beaconPort: beaconPort, nodeTimeout: nodeTimeout);
+    if (_wasListeningBeforePause || _listenerRefCount > 0) {
+      await startListening(
+        beaconPort: beaconPort ?? _activeListenPort,
+        nodeTimeout: nodeTimeout ?? _activeNodeTimeout,
+        bindAddress: _activeListenBindAddress,
+      );
     }
     _ensureManualKeepAliveTimer();
   }
@@ -737,8 +1052,9 @@ class OrpheusBeaconService {
   /// Cleans up all sockets, timers, and broadcast stream controllers.
   Future<void> dispose() async {
     _isDisposed = true;
+    stopConnectivityMonitoring();
     stopAnnouncing();
-    stopListening();
+    stopListening(force: true);
     _stopManualKeepAliveTimer();
     _manualFailureCounts.clear();
     _activeNodes.clear();

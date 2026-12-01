@@ -98,6 +98,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
   _NexusSortMode _sortMode = _NexusSortMode.title;
 
   late final AnimationController _pulseCtrl;
+  bool _holdsListeningLease = false;
 
   @override
   void initState() {
@@ -123,6 +124,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
 
     _refreshLocalDownloadedIds();
     _consumePendingNexusNode();
+    unawaited(_ensureListeningLease());
 
     if (_selectedNode != null && !_isLoadingCatalog && _catalogTracks.isEmpty) {
       _loadCatalog();
@@ -132,12 +134,44 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
   @override
   void dispose() {
     AppNavigationCoordinator.instance.pendingNexusNode.removeListener(_onPendingNexusNode);
+    if (_holdsListeningLease) {
+      _beacon.releaseListening();
+      _holdsListeningLease = false;
+    }
     _pulseCtrl.dispose();
     _beaconSub?.cancel();
     _downloadSub?.cancel();
     _dbSub?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _ensureListeningLease() async {
+    if (_holdsListeningLease) {
+      if (!_beacon.isListening) {
+        try {
+          await _beacon.startListening();
+        } catch (_) {}
+      }
+      return;
+    }
+    _holdsListeningLease = true;
+    try {
+      await _beacon.acquireListening();
+    } catch (_) {
+      _holdsListeningLease = false;
+    }
+  }
+
+  Future<void> _triggerDiscoveryScan() async {
+    await _ensureListeningLease();
+    try {
+      if (!_beacon.isAnnouncing) {
+        await _beacon.startAnnouncing();
+      } else {
+        await _beacon.sendBeaconNow();
+      }
+    } catch (_) {}
   }
 
   void _onPendingNexusNode() {
@@ -626,7 +660,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
                 icon: const Icon(Icons.sync_rounded, color: AppTheme.textSecondary, size: 22),
                 tooltip: 'Buscar nuevos nodos',
                 onPressed: () {
-                  _beacon.resume();
+                  unawaited(_triggerDiscoveryScan());
                   _loadCatalog(forceRefresh: true);
                 },
               ),
@@ -681,7 +715,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
             ),
             TextButton(
               onPressed: () {
-                _beacon.resume();
+                unawaited(_triggerDiscoveryScan());
               },
               child: const Text('Reintentar', style: TextStyle(color: AppTheme.accent, fontSize: 12)),
             ),
@@ -805,8 +839,8 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
           ),
           TextButton(
             onPressed: () {
-              _beacon.resume();
-              _loadCatalog();
+              unawaited(_triggerDiscoveryScan());
+              _loadCatalog(forceRefresh: true);
             },
             child: const Text(
               'Reconectar',
@@ -1190,7 +1224,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
                     style: TextStyle(fontWeight: FontWeight.w700),
                   ),
                   onPressed: () {
-                    _beacon.resume();
+                    unawaited(_triggerDiscoveryScan());
                     _refreshLocalDownloadedIds();
                   },
                 ),

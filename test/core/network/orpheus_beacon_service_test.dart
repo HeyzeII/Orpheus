@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -457,6 +459,127 @@ void main() {
       expect(connected.baseUrl, equals('http://192.168.43.1:50505'));
       expect(service.activeNodes.length, equals(1));
 
+      await service.dispose();
+    });
+
+    test('computeSubnetBroadcastTargets computes directed /24 broadcasts and deduplicates', () {
+      final targets = OrpheusBeaconService.computeSubnetBroadcastTargets([
+        '192.168.43.1',
+        '192.168.43.25',
+        '172.20.10.1',
+        '10.42.0.1',
+        '127.0.0.1',
+        '169.254.12.34',
+      ]);
+
+      final addrs = targets.map((t) => t.address).toList();
+      expect(addrs, contains('192.168.43.255'));
+      expect(addrs, contains('172.20.10.255'));
+      expect(addrs, contains('10.42.0.255'));
+      expect(addrs, contains('255.255.255.255'));
+      expect(addrs.where((a) => a == '192.168.43.255').length, equals(1));
+      expect(addrs, isNot(contains('127.0.0.255')));
+      expect(addrs, isNot(contains('169.254.12.255')));
+    });
+
+    test('acquireListening and releaseListening manage shared listener leases', () async {
+      final service = OrpheusBeaconService(deviceId: 'lease-device');
+
+      await service.acquireListening(
+        beaconPort: testPort + 6,
+        bindAddress: InternetAddress.loopbackIPv4,
+      );
+      expect(service.isListening, isTrue);
+      expect(service.listenerRefCount, equals(1));
+
+      // Second consumer (e.g. NearbyDevicesView) acquires lease
+      await service.acquireListening(
+        beaconPort: testPort + 6,
+        bindAddress: InternetAddress.loopbackIPv4,
+      );
+      expect(service.isListening, isTrue);
+      expect(service.listenerRefCount, equals(2));
+
+      // Releasing one lease keeps shared listening socket open
+      service.releaseListening();
+      expect(service.listenerRefCount, equals(1));
+      expect(service.isListening, isTrue);
+
+      // Pause + resume preserves lease and reopens socket
+      service.pause();
+      expect(service.isListening, isFalse);
+      expect(service.listenerRefCount, equals(1));
+
+      await service.resume();
+      expect(service.isListening, isTrue);
+      expect(service.listenerRefCount, equals(1));
+
+      // Final release closes socket
+      service.releaseListening();
+      expect(service.listenerRefCount, equals(0));
+      expect(service.isListening, isFalse);
+
+      await service.dispose();
+    });
+
+    test('multi-interface announce tolerates interface enumeration or bind errors', () async {
+      final service = OrpheusBeaconService(
+        deviceId: 'multi-iface-host',
+        interfaceProvider: () async => throw const SocketException('Simulated interface error'),
+      );
+
+      // Should not throw even if NetworkInterface enumeration fails
+      await service.startAnnouncing(beaconPort: testPort + 7);
+      expect(service.isAnnouncing, isTrue);
+      await service.sendBeaconNow();
+
+      await service.dispose();
+    });
+
+    test('connectivity changes refresh UDP bindings without dropping manual nodes', () async {
+      final controller = StreamController<List<ConnectivityResult>>.broadcast();
+      final service = OrpheusBeaconService(
+        deviceId: 'net-watch-device',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+
+      service.addOrUpdateNode(
+        DiscoveredNode(
+          deviceId: 'pinned-hotspot',
+          deviceName: 'Hotspot-Node',
+          platform: 'android',
+          port: 50505,
+          address: InternetAddress('192.168.43.1'),
+          version: '1.0.0',
+          lastSeen: DateTime.now(),
+          isManual: true,
+        ),
+      );
+
+      await service.acquireListening(
+        beaconPort: testPort + 8,
+        bindAddress: InternetAddress.loopbackIPv4,
+      );
+      await service.startAnnouncing(
+        beaconPort: testPort + 8,
+        broadcastAddress: InternetAddress.loopbackIPv4,
+      );
+
+      service.startConnectivityMonitoring(
+        connectivityStream: controller.stream,
+        debounce: const Duration(milliseconds: 20),
+      );
+
+      // Trigger network change (e.g. Hotspot enabled)
+      controller.add([ConnectivityResult.wifi]);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+
+      expect(service.isListening, isTrue);
+      expect(service.isAnnouncing, isTrue);
+      expect(service.activeNodes.length, equals(1));
+      expect(service.activeNodes.first.deviceId, equals('pinned-hotspot'));
+
+      await controller.close();
       await service.dispose();
     });
   });

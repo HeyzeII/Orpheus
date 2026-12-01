@@ -28,6 +28,8 @@
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Orpheus utiliza la red local para descubrir otros dispositivos con Orpheus y transmitir o sincronizar tu biblioteca musical mediante Modo Nexus.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

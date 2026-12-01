@@ -350,4 +350,32 @@ void main() {
       }
     });
   });
+
+  group('LocalSyncServer IP Prioritization', () {
+    test('prioritizes RFC1918 LAN/Hotspot IPs over CGNAT and link-local, filtering loopback', () {
+      final sorted = LocalSyncServer.prioritizeLocalIpAddresses([
+        '169.254.10.5',
+        '127.0.0.1',
+        '100.64.12.34',
+        '10.42.0.1',
+        '172.20.10.1',
+        '192.168.43.1',
+        '192.168.43.1', // duplicate
+        '0.0.0.0',
+        '',
+        'invalid-ip',
+      ]);
+
+      expect(
+        sorted,
+        equals([
+          '192.168.43.1',
+          '172.20.10.1',
+          '10.42.0.1',
+          '100.64.12.34',
+          '169.254.10.5',
+        ]),
+      );
+    });
+  });
 }
