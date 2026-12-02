@@ -620,160 +620,204 @@ class MediaCacheService {
     try {
       final baseDir = await getBaseCacheDirectory(musicDirectoryPath);
       final stateFile = File('${baseDir.path}/library_state.json');
+      final tmpFile = File('${baseDir.path}/library_state.json.tmp');
       final updated = Map<String, dynamic>.from(state);
       updated['version'] = 1;
       updated['updatedAt'] = DateTime.now().millisecondsSinceEpoch;
 
       final jsonString = const JsonEncoder.withIndent('  ').convert(updated);
-      await stateFile.writeAsString(jsonString);
+      await tmpFile.writeAsString(jsonString);
+      if (await stateFile.exists()) {
+        await stateFile.delete();
+      }
+      await tmpFile.rename(stateFile.path);
     } catch (e) {
       debugPrint('[MediaCacheService] Error saving library_state.json: $e');
     }
+  }
+
+  Future<void> _stateExportChain = Future<void>.value();
+
+  Future<T> _runSerializedStateExport<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _stateExportChain = _stateExportChain.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, s) {
+        completer.completeError(e, s);
+      }
+    });
+    return completer.future;
+  }
+
+  String? _relativeTrackPath(Track track, String? musicDirectoryPath) {
+    if (musicDirectoryPath == null || musicDirectoryPath.trim().isEmpty) {
+      return null;
+    }
+    try {
+      final filePath = track.filePath;
+      if (AudioPlayerService.isRemoteUri(filePath)) {
+        return null;
+      }
+      final root = p.normalize(musicDirectoryPath.trim());
+      final file = p.normalize(filePath);
+      if (p.isWithin(root, file)) {
+        return p.relative(file, from: root);
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// Exports current library state (liked tracks and custom playlists) to `library_state.json`.
   ///
   /// Uses a Smart Merge strategy: preserves existing fingerprints for tracks that might be
   /// temporarily missing from disk / local DB, while updating active tracks and playlists.
+  /// Serialized internally to prevent race conditions during concurrent downloads.
   Future<void> exportLibraryState({
     required List<Track> allTracks,
     required Set<String> likedTrackIds,
     required List<Playlist> customPlaylists,
     String? musicDirectoryPath,
-  }) async {
-    final existingState = await readLibraryState(musicDirectoryPath);
-    final existingLiked = (existingState['likedTracks'] as List?)
-            ?.whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList() ??
-        <Map<String, dynamic>>[];
-    final existingPlaylists = (existingState['playlists'] as List?)
-            ?.whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList() ??
-        <Map<String, dynamic>>[];
-
-    final trackMap = <int, Track>{
-      for (final t in allTracks) t.id: t,
-    };
-
-    // Set of all fingerprints present in the local database
-    final localDbFingerprints = <String>{};
-    final trackIdToFp = <String, String>{};
-    for (final t in allTracks) {
-      final fp = StringSanitizer.generateTrackFingerprint(
-        artist: t.displayArtist,
-        title: t.displayTitle,
-        durationMs: t.duration * 1000,
-      );
-      localDbFingerprints.add(fp);
-      trackIdToFp[t.trackId] = fp;
-    }
-
-    // 1. Liked Tracks Merge
-    final likedList = <Map<String, dynamic>>[];
-    final exportedLikedFps = <String>{};
-
-    for (final t in allTracks) {
-      if (likedTrackIds.contains(t.trackId)) {
-        final fp = trackIdToFp[t.trackId]!;
-        likedList.add({
-          'fingerprint': fp,
-          'artist': t.displayArtist,
-          'title': t.displayTitle,
-          'durationSec': t.duration,
-        });
-        exportedLikedFps.add(fp);
-      }
-    }
-
-    // Preserve liked tracks from existing JSON that are NOT present in current local DB
-    for (final ex in existingLiked) {
-      final fp = ex['fingerprint'] as String?;
-      if (fp != null && !localDbFingerprints.contains(fp) && !exportedLikedFps.contains(fp)) {
-        likedList.add(ex);
-        exportedLikedFps.add(fp);
-      }
-    }
-
-    // 2. Playlists Merge
-    final existingPlaylistsMap = <String, Map<String, dynamic>>{
-      for (final p in existingPlaylists)
-        if (p['playlistId'] != null) p['playlistId'] as String: p,
-    };
-
-    final playlistsList = <Map<String, dynamic>>[];
-    final processedPlaylistIds = <String>{};
-
-    // Merge deleted playlist blacklist
-    final existingDeleted = (existingState['deletedPlaylistIds'] as List?)
-            ?.whereType<String>()
-            .toSet() ??
-        <String>{};
-    final mergedDeleted = {...existingDeleted, ..._deletedPlaylistIds};
-    _deletedPlaylistIds.addAll(mergedDeleted);
-
-    for (final pl in customPlaylists) {
-      if (pl.isDefault || pl.playlistId == '__liked__' || mergedDeleted.contains(pl.playlistId)) continue;
-      processedPlaylistIds.add(pl.playlistId);
-
-      final existingPl = existingPlaylistsMap[pl.playlistId];
-      final existingTracks = (existingPl?['tracks'] as List?)
+  }) {
+    return _runSerializedStateExport(() async {
+      final existingState = await readLibraryState(musicDirectoryPath);
+      final existingLiked = (existingState['likedTracks'] as List?)
+              ?.whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList() ??
+          <Map<String, dynamic>>[];
+      final existingPlaylists = (existingState['playlists'] as List?)
               ?.whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList() ??
           <Map<String, dynamic>>[];
 
-      final playlistTracks = <Map<String, dynamic>>[];
-      final handledFps = <String>{};
+      final trackMap = <int, Track>{
+        for (final t in allTracks) t.id: t,
+      };
 
-      for (final intId in pl.trackIds) {
-        final t = trackMap[intId];
-        if (t != null) {
-          final fp = trackIdToFp[t.trackId] ??
-              StringSanitizer.generateTrackFingerprint(
-                artist: t.displayArtist,
-                title: t.displayTitle,
-                durationMs: t.duration * 1000,
-              );
-          playlistTracks.add({
+      // Set of all fingerprints present in the local database
+      final localDbFingerprints = <String>{};
+      final trackIdToFp = <String, String>{};
+      for (final t in allTracks) {
+        final fp = StringSanitizer.generateTrackFingerprint(
+          artist: t.displayArtist,
+          title: t.displayTitle,
+          durationMs: t.duration * 1000,
+        );
+        localDbFingerprints.add(fp);
+        trackIdToFp[t.trackId] = fp;
+      }
+
+      // 1. Liked Tracks Merge
+      final likedList = <Map<String, dynamic>>[];
+      final exportedLikedFps = <String>{};
+
+      for (final t in allTracks) {
+        if (likedTrackIds.contains(t.trackId)) {
+          final fp = trackIdToFp[t.trackId]!;
+          final relPath = _relativeTrackPath(t, musicDirectoryPath);
+          likedList.add({
             'fingerprint': fp,
+            'trackId': t.trackId,
+            'relativePath': ?relPath,
             'artist': t.displayArtist,
             'title': t.displayTitle,
             'durationSec': t.duration,
           });
-          handledFps.add(fp);
+          exportedLikedFps.add(fp);
         }
       }
 
-      // Preserve tracks from existing playlist whose files are absent from local DB
-      for (final exTrack in existingTracks) {
-        final fp = exTrack['fingerprint'] as String?;
-        if (fp != null && !localDbFingerprints.contains(fp) && !handledFps.contains(fp)) {
-          playlistTracks.add(exTrack);
-          handledFps.add(fp);
+      // Preserve liked tracks from existing JSON that are NOT present in current local DB
+      for (final ex in existingLiked) {
+        final fp = ex['fingerprint'] as String?;
+        if (fp != null && !localDbFingerprints.contains(fp) && !exportedLikedFps.contains(fp)) {
+          likedList.add(ex);
+          exportedLikedFps.add(fp);
         }
       }
 
-      playlistsList.add({
-        'playlistId': pl.playlistId,
-        'name': pl.name,
-        'description': pl.description,
-        'customCoverPath': pl.customCoverPath,
-        'updatedAt': pl.updatedAt?.millisecondsSinceEpoch,
-        'tracks': playlistTracks,
-      });
-    }
+      // 2. Playlists Merge
+      final existingPlaylistsMap = <String, Map<String, dynamic>>{
+        for (final p in existingPlaylists)
+          if (p['playlistId'] != null) p['playlistId'] as String: p,
+      };
 
-    final state = <String, dynamic>{
-      'version': 1,
-      'updatedAt': DateTime.now().millisecondsSinceEpoch,
-      'likedTracks': likedList,
-      'playlists': playlistsList,
-      'deletedPlaylistIds': mergedDeleted.toList(),
-    };
+      final playlistsList = <Map<String, dynamic>>[];
 
-    await saveLibraryState(state, musicDirectoryPath);
+      // Merge deleted playlist blacklist
+      final existingDeleted = (existingState['deletedPlaylistIds'] as List?)
+              ?.whereType<String>()
+              .toSet() ??
+          <String>{};
+      final mergedDeleted = {...existingDeleted, ..._deletedPlaylistIds};
+      _deletedPlaylistIds.addAll(mergedDeleted);
+
+      for (final pl in customPlaylists) {
+        if (pl.isDefault || pl.playlistId == '__liked__' || mergedDeleted.contains(pl.playlistId)) continue;
+
+        final existingPl = existingPlaylistsMap[pl.playlistId];
+        final existingTracks = (existingPl?['tracks'] as List?)
+                ?.whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList() ??
+            <Map<String, dynamic>>[];
+
+        final playlistTracks = <Map<String, dynamic>>[];
+        final handledFps = <String>{};
+
+        for (final intId in pl.trackIds) {
+          final t = trackMap[intId];
+          if (t != null) {
+            final fp = trackIdToFp[t.trackId] ??
+                StringSanitizer.generateTrackFingerprint(
+                  artist: t.displayArtist,
+                  title: t.displayTitle,
+                  durationMs: t.duration * 1000,
+                );
+            final relPath = _relativeTrackPath(t, musicDirectoryPath);
+            playlistTracks.add({
+              'fingerprint': fp,
+              'trackId': t.trackId,
+              'relativePath': ?relPath,
+              'artist': t.displayArtist,
+              'title': t.displayTitle,
+              'durationSec': t.duration,
+            });
+            handledFps.add(fp);
+          }
+        }
+
+        // Preserve tracks from existing playlist whose files are absent from local DB
+        for (final exTrack in existingTracks) {
+          final fp = exTrack['fingerprint'] as String?;
+          if (fp != null && !localDbFingerprints.contains(fp) && !handledFps.contains(fp)) {
+            playlistTracks.add(exTrack);
+            handledFps.add(fp);
+          }
+        }
+
+        playlistsList.add({
+          'playlistId': pl.playlistId,
+          'name': pl.name,
+          'description': pl.description,
+          'customCoverPath': pl.customCoverPath,
+          'updatedAt': pl.updatedAt?.millisecondsSinceEpoch,
+          'tracks': playlistTracks,
+        });
+      }
+
+      final state = <String, dynamic>{
+        'version': 1,
+        'updatedAt': DateTime.now().millisecondsSinceEpoch,
+        'likedTracks': likedList,
+        'playlists': playlistsList,
+        'deletedPlaylistIds': mergedDeleted.toList(),
+      };
+
+      await saveLibraryState(state, musicDirectoryPath);
+    });
   }
 
   // ── Portable Library Stats & Acoustic Descriptors Persistence ───────────────

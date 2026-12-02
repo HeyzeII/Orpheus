@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:isar/isar.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/app_config.dart';
@@ -9,6 +10,7 @@ import '../models/playback_state.dart';
 import '../models/playlist.dart';
 import '../models/track.dart';
 import '../services/media_cache_service.dart';
+import '../services/sync_download_manager.dart';
 import '../utils/string_sanitizer.dart';
 
 /// Singleton service that owns the Isar database instance for Orpheus.
@@ -912,19 +914,30 @@ class LocalDatabase {
   }
 
   /// Exports current library state (likes and playlists) to `.orpheus_cache/library_state.json`
-  /// across all configured scan directories.
+  /// across all configured scan directories and the active downloads root directory.
   Future<void> syncLibraryStateToDisk() async {
     try {
       if (_isTestUninitialized) return;
       final config = await getConfig();
-      final scanDirs = config.scanDirectories;
-      if (scanDirs.isEmpty) return;
+      final targetDirs = <String>{
+        for (final d in config.scanDirectories)
+          if (d.trim().isNotEmpty) p.normalize(d.trim()),
+      };
+
+      try {
+        final downloadDir = await SyncDownloadManager.instance.resolveDownloadDirectory();
+        if (downloadDir.existsSync()) {
+          targetDirs.add(p.normalize(downloadDir.path));
+        }
+      } catch (_) {}
+
+      if (targetDirs.isEmpty) return;
 
       final allTracks = await getAllTracks();
       final allPlaylists = await getAllPlaylists();
       final likedIds = likedTrackIdsNotifier.value;
 
-      for (final dir in scanDirs) {
+      for (final dir in targetDirs) {
         await MediaCacheService.instance.exportLibraryState(
           allTracks: allTracks,
           likedTrackIds: likedIds,

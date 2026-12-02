@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -12,6 +13,7 @@ import '../models/track.dart';
 import '../network/local_sync_client.dart';
 import '../utils/debug_logger.dart';
 import '../utils/string_sanitizer.dart';
+import 'media_cache_service.dart';
 
 /// Status of an offline synchronization download task.
 enum SyncDownloadStatus {
@@ -180,6 +182,8 @@ class SyncDownloadManager {
   final Map<String, bool> _cancellationFlags = {};
   final Map<String, IOSink> _activeSinks = {};
   final Map<String, Set<String>> _pendingPlaylistTracks = {};
+  final Map<String, List<String>> _pendingPlaylistTrackOrder = {};
+  Future<void> _reconcileChain = Future<void>.value();
 
   bool _isDisposed = false;
 
@@ -489,20 +493,24 @@ class SyncDownloadManager {
   }
 
   /// Enqueues all tracks in a [RemotePlaylist] for download and safely creates or reconciles
-  /// the local [Playlist] in the Isar database, preserving referential integrity.
+  /// the local [Playlist] in the Isar database, preserving exact track order regardless
+  /// of asynchronous download completion order.
   Future<List<SyncDownloadTask>> enqueueRemotePlaylist(
     RemotePlaylist remotePlaylist,
     List<Track> allRemoteTracks, {
     LocalSyncClient? client,
     bool skipAlreadyDownloaded = true,
   }) async {
-    final targetIds = remotePlaylist.trackIds.toSet();
-    final playlistTracks = allRemoteTracks
-        .where((t) => targetIds.contains(t.trackId))
-        .toList();
+    final trackByUuid = <String, Track>{
+      for (final t in allRemoteTracks) t.trackId: t,
+    };
+    final orderedTracks = <Track>[
+      for (final id in remotePlaylist.trackIds)
+        if (trackByUuid[id] != null) trackByUuid[id]!,
+    ];
 
     final tasks = await enqueueTracks(
-      playlistTracks,
+      orderedTracks,
       client: client,
       skipAlreadyDownloaded: skipAlreadyDownloaded,
     );
@@ -515,21 +523,44 @@ class SyncDownloadManager {
             ..description = remotePlaylist.description
             ..trackIds = []);
 
-      final currentLocalIds = List<int>.from(playlist.trackIds);
+      playlist.name = remotePlaylist.name;
+      playlist.description = remotePlaylist.description;
+      playlist.updatedAt = DateTime.now();
+
+      _pendingPlaylistTrackOrder[remotePlaylist.playlistId] =
+          List<String>.from(remotePlaylist.trackIds);
+
+      final resolvedRemoteIds = <int>[];
+      final expectedSet = remotePlaylist.trackIds.toSet();
+      final allResolvedIdsForExpected = <int>{};
+      bool hasPending = false;
 
       for (final trackId in remotePlaylist.trackIds) {
         final existingTrack = await _db.getTrackByTrackId(trackId);
         if (existingTrack != null) {
-          if (!currentLocalIds.contains(existingTrack.id)) {
-            currentLocalIds.add(existingTrack.id);
-          }
+          resolvedRemoteIds.add(existingTrack.id);
+          allResolvedIdsForExpected.add(existingTrack.id);
         } else {
-          _pendingPlaylistTracks.putIfAbsent(trackId, () => {}).add(remotePlaylist.playlistId);
+          hasPending = true;
+          _pendingPlaylistTracks
+              .putIfAbsent(trackId, () => {})
+              .add(remotePlaylist.playlistId);
         }
       }
 
-      playlist.trackIds = currentLocalIds;
+      // Preserve any existing local entries not covered by this remote snapshot,
+      // then append the resolved remote tracks in exact remotePlaylist.trackIds order.
+      final preservedLocalIds = playlist.trackIds
+          .where((id) => !allResolvedIdsForExpected.contains(id))
+          .toList();
+      playlist.trackIds = [...preservedLocalIds, ...resolvedRemoteIds];
       await _db.savePlaylist(playlist);
+
+      if (!hasPending || expectedSet.isEmpty) {
+        _pendingPlaylistTrackOrder.remove(remotePlaylist.playlistId);
+      }
+      await _persistPendingPlaylistOrder();
+      await _syncPortableBackup();
     } catch (e) {
       DebugLogger.log('SyncDownloadManager: Error reconciling remote playlist: $e');
     }
@@ -805,6 +836,7 @@ class SyncDownloadManager {
           existing.customMetadata = task.track.customMetadata;
           existing.hasCustomMetadata = task.track.hasCustomMetadata;
           existing.downloadSource = task.track.downloadSource;
+          if (task.track.isLiked) existing.isLiked = true;
           if (task.track.title != null) existing.title = task.track.title;
           if (task.track.artist != null) existing.artist = task.track.artist;
           if (task.track.album != null) existing.album = task.track.album;
@@ -817,7 +849,9 @@ class SyncDownloadManager {
 
         final savedTrack = existing ?? await _db.getTrackByTrackId(task.trackId);
         if (savedTrack != null) {
+          await _syncLikedStatus(savedTrack);
           await _reconcilePendingPlaylists(savedTrack.id, task.trackId);
+          await _syncPortableBackup();
         }
       } catch (e) {
         DebugLogger.log('SyncDownloadManager: Error saving track to DB: $e');
@@ -951,20 +985,155 @@ class SyncDownloadManager {
     );
   }
 
-  /// Links a freshly downloaded and saved track into any local playlists that were downloaded from remote nodes.
-  Future<void> _reconcilePendingPlaylists(int localId, String trackId) async {
-    final pendingPlaylistIds = _pendingPlaylistTracks.remove(trackId);
-    if (pendingPlaylistIds == null || pendingPlaylistIds.isEmpty) return;
+  /// Synchronizes `isLiked` status for a freshly downloaded track with the
+  /// `'__liked__'` system playlist and reactive notifier.
+  Future<void> _syncLikedStatus(Track track) async {
+    if (!track.isLiked) return;
+    try {
+      final likedPlaylist = await _db.getPlaylistById('__liked__');
+      if (likedPlaylist != null && !likedPlaylist.trackIds.contains(track.id)) {
+        likedPlaylist.trackIds = List<int>.from(likedPlaylist.trackIds)..add(track.id);
+        likedPlaylist.updatedAt = DateTime.now();
+        await _db.savePlaylist(likedPlaylist);
+      }
 
-    for (final playlistId in pendingPlaylistIds) {
-      try {
-        final playlist = await _db.getPlaylistById(playlistId);
-        if (playlist != null && !playlist.trackIds.contains(localId)) {
-          playlist.trackIds = List<int>.from(playlist.trackIds)..add(localId);
-          await _db.savePlaylist(playlist);
-        }
-      } catch (_) {}
+      final updatedSet = Set<String>.from(_db.likedTrackIdsNotifier.value);
+      if (updatedSet.add(track.trackId)) {
+        _db.likedTrackIdsNotifier.value = updatedSet;
+      }
+    } catch (e) {
+      DebugLogger.log('SyncDownloadManager: Error syncing liked status: $e');
     }
+  }
+
+  /// Persists portable playlists and liked tracks state into `<downloadDir>/.orpheus_cache/library_state.json`.
+  Future<void> _syncPortableBackup() async {
+    try {
+      final downloadDir = await resolveDownloadDirectory();
+      if (!downloadDir.existsSync()) return;
+
+      final allTracks = await _db.getAllTracks();
+      final allPlaylists = await _db.getAllPlaylists();
+      final likedIds = <String>{
+        ..._db.likedTrackIdsNotifier.value,
+        for (final t in allTracks)
+          if (t.isLiked) t.trackId,
+      };
+
+      await MediaCacheService.instance.exportLibraryState(
+        allTracks: allTracks,
+        likedTrackIds: likedIds,
+        customPlaylists: allPlaylists,
+        musicDirectoryPath: downloadDir.path,
+      );
+    } catch (e) {
+      DebugLogger.log('SyncDownloadManager: Error exporting portable backup: $e');
+    }
+  }
+
+  Future<File> _pendingPlaylistsFile() async {
+    final downloadDir = await resolveDownloadDirectory();
+    final cacheDir = Directory(p.join(downloadDir.path, '.orpheus_cache'));
+    if (!cacheDir.existsSync()) {
+      await cacheDir.create(recursive: true);
+    }
+    return File(p.join(cacheDir.path, 'pending_playlists.json'));
+  }
+
+  Future<void> _persistPendingPlaylistOrder() async {
+    try {
+      final file = await _pendingPlaylistsFile();
+      if (_pendingPlaylistTrackOrder.isEmpty) {
+        if (await file.exists()) {
+          await file.delete();
+        }
+        return;
+      }
+      await file.writeAsString(jsonEncode(_pendingPlaylistTrackOrder));
+    } catch (_) {}
+  }
+
+  Future<void> _hydratePendingPlaylistOrderIfEmpty() async {
+    if (_pendingPlaylistTrackOrder.isNotEmpty) return;
+    try {
+      final file = await _pendingPlaylistsFile();
+      if (!await file.exists()) return;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is Map<String, dynamic>) {
+        for (final entry in decoded.entries) {
+          if (entry.value is List) {
+            _pendingPlaylistTrackOrder[entry.key] =
+                (entry.value as List).map((e) => e.toString()).toList();
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Links a freshly downloaded and saved track into any local playlists that were
+  /// downloaded from remote nodes, preserving the original playlist track order.
+  Future<void> _reconcilePendingPlaylists(int localId, String trackId) {
+    final completer = Completer<void>();
+    _reconcileChain = _reconcileChain.then((_) async {
+      try {
+        await _hydratePendingPlaylistOrderIfEmpty();
+
+        final waitingIds = <String>{
+          ...?_pendingPlaylistTracks.remove(trackId),
+          for (final entry in _pendingPlaylistTrackOrder.entries)
+            if (entry.value.contains(trackId)) entry.key,
+        };
+        if (waitingIds.isEmpty) {
+          completer.complete();
+          return;
+        }
+
+        for (final playlistId in waitingIds) {
+          try {
+            final playlist = await _db.getPlaylistById(playlistId);
+            if (playlist == null) continue;
+
+            final expectedOrder = _pendingPlaylistTrackOrder[playlistId];
+            if (expectedOrder != null && expectedOrder.isNotEmpty) {
+              final resolvedOrderedIds = <int>[];
+              final resolvedIdSet = <int>{};
+              bool stillHasPending = false;
+
+              for (final uuid in expectedOrder) {
+                final t = await _db.getTrackByTrackId(uuid);
+                if (t != null) {
+                  resolvedOrderedIds.add(t.id);
+                  resolvedIdSet.add(t.id);
+                } else {
+                  stillHasPending = true;
+                }
+              }
+
+              final preservedLocalIds = playlist.trackIds
+                  .where((id) => !resolvedIdSet.contains(id))
+                  .toList();
+              playlist.trackIds = [...preservedLocalIds, ...resolvedOrderedIds];
+              playlist.updatedAt = DateTime.now();
+              await _db.savePlaylist(playlist);
+
+              if (!stillHasPending) {
+                _pendingPlaylistTrackOrder.remove(playlistId);
+              }
+            } else if (!playlist.trackIds.contains(localId)) {
+              playlist.trackIds = List<int>.from(playlist.trackIds)..add(localId);
+              playlist.updatedAt = DateTime.now();
+              await _db.savePlaylist(playlist);
+            }
+          } catch (_) {}
+        }
+
+        await _persistPendingPlaylistOrder();
+        completer.complete();
+      } catch (e, s) {
+        completer.completeError(e, s);
+      }
+    });
+    return completer.future;
   }
 
   /// Disposes active sinks and stream controllers.

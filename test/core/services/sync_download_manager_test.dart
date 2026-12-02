@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -6,11 +7,16 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:isar/isar.dart';
+import 'package:orpheus/core/database/local_database.dart';
+import 'package:orpheus/core/models/app_config.dart';
 import 'package:orpheus/core/models/custom_metadata.dart';
 import 'package:orpheus/core/models/playlist.dart';
 import 'package:orpheus/core/models/track.dart';
 import 'package:orpheus/core/network/local_sync_client.dart';
 import 'package:orpheus/core/network/local_sync_server.dart';
+import 'package:orpheus/core/services/audio_scanner.dart';
+import 'package:orpheus/core/services/media_cache_service.dart';
 import 'package:orpheus/core/services/sync_download_manager.dart';
 import 'package:shelf/shelf.dart' as shelf;
 
@@ -624,5 +630,206 @@ void main() {
       expect(resolved.path, contains('Orpheus'));
       expect(resolved.path, contains('Downloads'));
     });
+
+    test('preserves exact remote playlist order across out-of-order concurrent downloads and exports portable backup', () async {
+      final db = _InMemoryDownloadDb();
+      final mockClient = MockClient((request) async {
+        // Make track 1 finish slower than tracks 2 and 3 to simulate out-of-order completion
+        if (request.url.path.endsWith('/t_first')) {
+          await Future<void>.delayed(const Duration(milliseconds: 80));
+        }
+        return http.Response.bytes([1, 2, 3, 4], 200);
+      });
+
+      final syncClient = LocalSyncClient(baseUrl: baseUrl, client: mockClient);
+      final manager = SyncDownloadManager(
+        db: db,
+        customDownloadDirectory: downloadDir,
+        maxConcurrentDownloads: 3,
+      );
+
+      final t1 = createMockRemoteTrack(trackId: 't_first', title: 'First Song');
+      final t2 = createMockRemoteTrack(trackId: 't_second', title: 'Second Song');
+      final t3 = createMockRemoteTrack(trackId: 't_third', title: 'Third Song');
+
+      final remotePlaylist = RemotePlaylist(
+        playlistId: 'pl_ordered_1',
+        name: 'Ordered Mix',
+        trackCount: 3,
+        trackIds: ['t_first', 't_second', 't_third'],
+      );
+
+      await manager.enqueueRemotePlaylist(
+        remotePlaylist,
+        [t3, t1, t2], // shuffled catalog order
+        client: syncClient,
+      );
+
+      await manager.onSummaryUpdated
+          .firstWhere((s) => s.completedTasks == 3 && s.isIdle)
+          .timeout(const Duration(seconds: 5));
+
+      // Verify exact DB order: [t_first.id, t_second.id, t_third.id]
+      final savedPlaylist = await db.getPlaylistById('pl_ordered_1');
+      expect(savedPlaylist, isNotNull);
+      final d1 = await db.getTrackByTrackId('t_first');
+      final d2 = await db.getTrackByTrackId('t_second');
+      final d3 = await db.getTrackByTrackId('t_third');
+      expect(d1, isNotNull);
+      expect(d2, isNotNull);
+      expect(d3, isNotNull);
+      expect(savedPlaylist!.trackIds, equals([d1!.id, d2!.id, d3!.id]));
+
+      // Verify portable backup exists in hidden .orpheus_cache inside downloadDir
+      final backupFile = File('${downloadDir.path}/.orpheus_cache/library_state.json');
+      expect(backupFile.existsSync(), isTrue);
+      final decoded = jsonDecode(await backupFile.readAsString()) as Map<String, dynamic>;
+      final exportedPlaylists = decoded['playlists'] as List;
+      expect(exportedPlaylists.length, equals(1));
+      final exportedTracks = exportedPlaylists.first['tracks'] as List;
+      expect(
+        exportedTracks.map((e) => e['trackId']).toList(),
+        equals(['t_first', 't_second', 't_third']),
+      );
+    });
+
+    test('syncs liked status on download and restores playlists, order, and likes after app data wipe', () async {
+      MediaCacheService.instance.customBaseDir = null;
+      final db = _InMemoryDownloadDb();
+      final mockClient = MockClient((request) async {
+        // Minimal valid empty FLAC header bytes so MetadataGod falls back cleanly
+        return http.Response.bytes([0x66, 0x4C, 0x61, 0x43], 200);
+      });
+
+      final syncClient = LocalSyncClient(baseUrl: baseUrl, client: mockClient);
+      final manager = SyncDownloadManager(
+        db: db,
+        customDownloadDirectory: downloadDir,
+        maxConcurrentDownloads: 2,
+      );
+
+      final likedTrack = createMockRemoteTrack(
+        trackId: 'liked_1',
+        title: 'Liked Song',
+        artist: 'Artist One',
+      )..isLiked = true;
+      final normalTrack = createMockRemoteTrack(
+        trackId: 'normal_2',
+        title: 'Normal Song',
+        artist: 'Artist Two',
+      )..isLiked = false;
+
+      final remotePlaylist = RemotePlaylist(
+        playlistId: 'pl_portable_wipe',
+        name: 'Portable Favorites',
+        trackCount: 2,
+        trackIds: ['liked_1', 'normal_2'],
+      );
+
+      await manager.enqueueRemotePlaylist(
+        remotePlaylist,
+        [likedTrack, normalTrack],
+        client: syncClient,
+      );
+
+      await manager.onSummaryUpdated
+          .firstWhere((s) => s.completedTasks == 2 && s.isIdle)
+          .timeout(const Duration(seconds: 5));
+
+      // Verify liked status synced into '__liked__' and notifier
+      final likedPl = await db.getPlaylistById('__liked__');
+      final savedLiked = await db.getTrackByTrackId('liked_1');
+      expect(savedLiked?.isLiked, isTrue);
+      expect(likedPl!.trackIds, contains(savedLiked!.id));
+      expect(db.likedTrackIdsNotifier.value, contains('liked_1'));
+
+      // Simulate clearing all app data: brand-new empty DB scanning the preserved downloadDir
+      final freshDb = _InMemoryDownloadDb();
+      final scanner = AudioScannerService(db: freshDb);
+      final results = await scanner.scanDirectory(downloadDir.path).toList();
+
+      // Hidden .orpheus_cache files must be ignored; only the 2 audio files scanned
+      expect(results.length, equals(2));
+
+      // Restored playlist preserves exact order
+      final restoredPl = await freshDb.getPlaylistById('pl_portable_wipe');
+      expect(restoredPl, isNotNull);
+      expect(restoredPl!.name, equals('Portable Favorites'));
+      expect(restoredPl.trackIds.length, equals(2));
+
+      final restoredTracks = await freshDb.getAllTracks();
+      final r1 = restoredTracks.firstWhere((t) => t.filePath.contains('liked_1_'));
+      final r2 = restoredTracks.firstWhere((t) => t.filePath.contains('normal_2_'));
+      expect(restoredPl.trackIds, equals([r1.id, r2.id]));
+
+      // Restored liked status in Track, '__liked__', and likedTrackIdsNotifier
+      expect(r1.isLiked, isTrue);
+      expect(r2.isLiked, isFalse);
+      final restoredLikedPl = await freshDb.getPlaylistById('__liked__');
+      expect(restoredLikedPl!.trackIds, contains(r1.id));
+      expect(freshDb.likedTrackIdsNotifier.value, contains(r1.trackId));
+    });
   });
+}
+
+class _InMemoryDownloadDb extends LocalDatabase {
+  _InMemoryDownloadDb() : super.internal() {
+    _playlists['__liked__'] = Playlist()
+      ..id = _autoId++
+      ..playlistId = '__liked__'
+      ..name = 'Liked Tracks'
+      ..description = 'Tracks you have marked as liked.'
+      ..isDefault = true;
+  }
+
+  final Map<String, Track> _tracks = {};
+  final Map<String, Playlist> _playlists = {};
+  int _autoId = 1;
+
+  @override
+  Future<AppConfig> getConfig() async => AppConfig();
+
+  @override
+  Future<void> saveTrack(Track track) async {
+    if (track.id == Isar.autoIncrement || track.id == 0) {
+      track.id = _autoId++;
+    }
+    _tracks[track.trackId] = track;
+  }
+
+  @override
+  Future<void> saveTracks(List<Track> tracks) async {
+    for (final track in tracks) {
+      await saveTrack(track);
+    }
+  }
+
+  @override
+  Future<List<Track>> getAllTracks() async => _tracks.values.toList();
+
+  @override
+  Future<Track?> getTrackByFilePath(String filePath) async {
+    for (final t in _tracks.values) {
+      if (t.filePath == filePath) return t;
+    }
+    return null;
+  }
+
+  @override
+  Future<Track?> getTrackByTrackId(String trackId) async => _tracks[trackId];
+
+  @override
+  Future<Playlist?> getPlaylistById(String playlistId) async =>
+      _playlists[playlistId];
+
+  @override
+  Future<List<Playlist>> getAllPlaylists() async => _playlists.values.toList();
+
+  @override
+  Future<void> savePlaylist(Playlist playlist) async {
+    if (playlist.id == Isar.autoIncrement || playlist.id == 0) {
+      playlist.id = _autoId++;
+    }
+    _playlists[playlist.playlistId] = playlist;
+  }
 }

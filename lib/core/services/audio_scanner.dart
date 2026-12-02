@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:metadata_god/metadata_god.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../database/local_database.dart';
@@ -107,12 +108,11 @@ class AudioScannerService {
     };
     mediaCache.markPlaylistsAsDeleted(deletedPlaylistIds);
 
-    final likedFingerprints = <String>{
+    final likedEntries = <Map<String, dynamic>>[
       if (libraryState['likedTracks'] is List)
         for (final item in (libraryState['likedTracks'] as List))
-          if (item is Map && item['fingerprint'] is String)
-            item['fingerprint'] as String,
-    };
+          if (item is Map) Map<String, dynamic>.from(item),
+    ];
 
     final portablePlaylists = <String, Map<String, dynamic>>{};
     if (libraryState['playlists'] is List) {
@@ -120,11 +120,11 @@ class AudioScannerService {
         if (pl is Map && pl['playlistId'] is String) {
           final plId = pl['playlistId'] as String;
           final trackList = pl['tracks'];
-          final fps = <String>[];
+          final trackEntries = <Map<String, dynamic>>[];
           if (trackList is List) {
             for (final tr in trackList) {
-              if (tr is Map && tr['fingerprint'] is String) {
-                fps.add(tr['fingerprint'] as String);
+              if (tr is Map) {
+                trackEntries.add(Map<String, dynamic>.from(tr));
               }
             }
           }
@@ -133,7 +133,7 @@ class AudioScannerService {
             'description': pl['description'] as String?,
             'customCoverPath': pl['customCoverPath'] as String?,
             'updatedAt': pl['updatedAt'] is int ? pl['updatedAt'] as int : null,
-            'fingerprints': fps,
+            'trackEntries': trackEntries,
           };
         }
       }
@@ -581,9 +581,14 @@ class AudioScannerService {
     }
 
     // Auto-recover Liked Tracks & Custom Playlists from library_state.json
-    if (likedFingerprints.isNotEmpty || portablePlaylists.isNotEmpty) {
+    if (likedEntries.isNotEmpty || portablePlaylists.isNotEmpty) {
       final allDbTracks = await _db.getAllTracks();
       final fpToTrack = <String, Track>{};
+      final trackIdToTrack = <String, Track>{};
+      final filenamePrefixToTrack = <String, Track>{};
+      final relPathToTrack = <String, Track>{};
+      final normalizedRoot = p.normalize(directoryPath);
+
       for (final t in allDbTracks) {
         final fp = StringSanitizer.generateTrackFingerprint(
           artist: t.displayArtist,
@@ -591,32 +596,64 @@ class AudioScannerService {
           durationMs: t.duration * 1000,
         );
         fpToTrack[fp] = t;
+        trackIdToTrack[t.trackId] = t;
+
+        final fileName = p.basename(t.filePath);
+        final underscoreIdx = fileName.indexOf('_');
+        if (underscoreIdx > 0) {
+          final prefixId = fileName.substring(0, underscoreIdx);
+          filenamePrefixToTrack.putIfAbsent(prefixId, () => t);
+        }
+
+        try {
+          final normPath = p.normalize(t.filePath);
+          if (p.isWithin(normalizedRoot, normPath)) {
+            relPathToTrack[p.relative(normPath, from: normalizedRoot)] = t;
+          }
+        } catch (_) {}
       }
 
       // 1. Recover Liked Tracks
-      if (likedFingerprints.isNotEmpty) {
+      if (likedEntries.isNotEmpty) {
         final likedPlaylist = await _db.getPlaylistById('__liked__');
-        if (likedPlaylist != null) {
-          final currentLikedIds = List<int>.from(likedPlaylist.trackIds);
-          final newlyLikedTrackIds = Set<String>.from(_db.likedTrackIdsNotifier.value);
-          var likedChanged = false;
+        final currentLikedIds = likedPlaylist != null
+            ? List<int>.from(likedPlaylist.trackIds)
+            : <int>[];
+        final newlyLikedTrackIds = Set<String>.from(_db.likedTrackIdsNotifier.value);
+        final tracksToMarkLiked = <Track>[];
+        var likedChanged = false;
 
-          for (final fp in likedFingerprints) {
-            final matchedTrack = fpToTrack[fp];
-            if (matchedTrack != null) {
-              if (!currentLikedIds.contains(matchedTrack.id)) {
-                currentLikedIds.add(matchedTrack.id);
-                likedChanged = true;
-              }
-              newlyLikedTrackIds.add(matchedTrack.trackId);
+        for (final entry in likedEntries) {
+          final matchedTrack = _matchPortableTrack(
+            entry,
+            fpToTrack: fpToTrack,
+            trackIdToTrack: trackIdToTrack,
+            filenamePrefixToTrack: filenamePrefixToTrack,
+            relPathToTrack: relPathToTrack,
+          );
+          if (matchedTrack != null) {
+            if (!currentLikedIds.contains(matchedTrack.id)) {
+              currentLikedIds.add(matchedTrack.id);
+              likedChanged = true;
+            }
+            if (!matchedTrack.isLiked) {
+              matchedTrack.isLiked = true;
+              tracksToMarkLiked.add(matchedTrack);
+            }
+            if (newlyLikedTrackIds.add(matchedTrack.trackId)) {
+              likedChanged = true;
             }
           }
+        }
 
-          if (likedChanged) {
-            likedPlaylist.trackIds = currentLikedIds;
-            await _db.savePlaylist(likedPlaylist);
-            _db.likedTrackIdsNotifier.value = newlyLikedTrackIds;
-          }
+        if (tracksToMarkLiked.isNotEmpty) {
+          await _db.saveTracks(tracksToMarkLiked);
+        }
+
+        if (likedPlaylist != null && likedChanged) {
+          likedPlaylist.trackIds = currentLikedIds;
+          await _db.savePlaylist(likedPlaylist);
+          _db.likedTrackIdsNotifier.value = newlyLikedTrackIds;
         }
       }
 
@@ -628,7 +665,7 @@ class AudioScannerService {
           continue;
         }
         final plData = entry.value;
-        final fps = plData['fingerprints'] as List<String>;
+        final trackEntries = plData['trackEntries'] as List<Map<String, dynamic>>;
 
         var playlist = await _db.getPlaylistById(plId);
         playlist ??= Playlist()
@@ -642,8 +679,14 @@ class AudioScannerService {
               : null;
 
         final targetIntIds = <int>[];
-        for (final fp in fps) {
-          final matched = fpToTrack[fp];
+        for (final item in trackEntries) {
+          final matched = _matchPortableTrack(
+            item,
+            fpToTrack: fpToTrack,
+            trackIdToTrack: trackIdToTrack,
+            filenamePrefixToTrack: filenamePrefixToTrack,
+            relPathToTrack: relPathToTrack,
+          );
           if (matched != null) {
             targetIntIds.add(matched.id);
           }
@@ -674,6 +717,32 @@ class AudioScannerService {
     } finally {
       isScanningNotifier.value = false;
     }
+  }
+
+  /// Matches a portable `library_state.json` entry against scanned DB tracks,
+  /// using `fingerprint` first and falling back to `trackId` (or downloaded
+  /// filename prefix `<trackId>_`) and `relativePath`.
+  Track? _matchPortableTrack(
+    Map<String, dynamic> entry, {
+    required Map<String, Track> fpToTrack,
+    required Map<String, Track> trackIdToTrack,
+    required Map<String, Track> filenamePrefixToTrack,
+    required Map<String, Track> relPathToTrack,
+  }) {
+    final fp = entry['fingerprint'] as String?;
+    if (fp != null && fpToTrack.containsKey(fp)) {
+      return fpToTrack[fp];
+    }
+    final trackId = entry['trackId'] as String?;
+    if (trackId != null && trackId.isNotEmpty) {
+      final byId = trackIdToTrack[trackId] ?? filenamePrefixToTrack[trackId];
+      if (byId != null) return byId;
+    }
+    final relPath = entry['relativePath'] as String?;
+    if (relPath != null && relPathToTrack.containsKey(relPath)) {
+      return relPathToTrack[relPath];
+    }
+    return null;
   }
 
   // ── Private helpers ────────────────────────────────────────────────────────
