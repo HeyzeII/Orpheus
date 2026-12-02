@@ -234,7 +234,6 @@ class SyncDownloadManager {
 
     try {
       final docDir = await getApplicationDocumentsDirectory();
-      return Directory(p.join(docDir.path, 'Orpheus', 'Downloads'));
       final baseDir = Directory(p.join(docDir.path, 'Orpheus', 'Downloads'));
       if (!baseDir.existsSync()) {
         await baseDir.create(recursive: true);
@@ -243,7 +242,6 @@ class SyncDownloadManager {
     } catch (_) {
       try {
         final supportDir = await getApplicationSupportDirectory();
-        return Directory(p.join(supportDir.path, 'downloads'));
         final fallbackDir = Directory(p.join(supportDir.path, 'downloads'));
         if (!fallbackDir.existsSync()) {
           await fallbackDir.create(recursive: true);
