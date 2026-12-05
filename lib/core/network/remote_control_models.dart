@@ -1,0 +1,341 @@
+/// Lifecycle states for a LAN remote-control session.
+enum RemoteSessionState {
+  disconnected,
+  requestingPair,
+  pendingApproval,
+  connected,
+  reconnecting,
+  rejected,
+  expired,
+}
+
+/// Incoming pairing request sent by a mobile controller to a desktop host.
+class RemotePairingRequest {
+  static const Duration kDefaultExpiration = Duration(seconds: 30);
+
+  final String requestId;
+  final String controllerDeviceId;
+  final String controllerDeviceName;
+  final String controllerPlatform;
+  final DateTime createdAt;
+  final DateTime expiresAt;
+
+  RemotePairingRequest({
+    required this.requestId,
+    required this.controllerDeviceId,
+    required this.controllerDeviceName,
+    required this.controllerPlatform,
+    DateTime? createdAt,
+    DateTime? expiresAt,
+  })  : createdAt = createdAt ?? DateTime.now().toUtc(),
+        expiresAt = expiresAt ??
+            (createdAt ?? DateTime.now().toUtc()).add(kDefaultExpiration);
+
+  /// Whether this pairing request has expired at [now] (defaults to UTC now).
+  bool isExpired([DateTime? now]) {
+    final checkTime = (now ?? DateTime.now()).toUtc();
+    return !checkTime.isBefore(expiresAt.toUtc());
+  }
+
+  Map<String, dynamic> toJson() => {
+        'requestId': requestId,
+        'controllerDeviceId': controllerDeviceId,
+        'controllerDeviceName': controllerDeviceName,
+        'controllerPlatform': controllerPlatform,
+        'createdAt': createdAt.toUtc().toIso8601String(),
+        'expiresAt': expiresAt.toUtc().toIso8601String(),
+      };
+
+  factory RemotePairingRequest.fromJson(Map<String, dynamic> json) {
+    final created = _parseUtcDate(json['createdAt']) ?? DateTime.now().toUtc();
+    final expires =
+        _parseUtcDate(json['expiresAt']) ?? created.add(kDefaultExpiration);
+
+    return RemotePairingRequest(
+      requestId: _readString(json['requestId']),
+      controllerDeviceId: _readString(json['controllerDeviceId']),
+      controllerDeviceName:
+          _readString(json['controllerDeviceName'], fallback: 'Dispositivo móvil'),
+      controllerPlatform: _readString(json['controllerPlatform']),
+      createdAt: created,
+      expiresAt: expires,
+    );
+  }
+}
+
+/// Lightweight metadata for the currently playing track on a remote desktop host.
+class RemoteTrackInfo {
+  final String id;
+  final String title;
+  final String artist;
+  final String album;
+  final int durationMs;
+  final String? artHash;
+  final bool hasArt;
+
+  RemoteTrackInfo({
+    required this.id,
+    required this.title,
+    required this.artist,
+    this.album = '',
+    int durationMs = 0,
+    this.artHash,
+    this.hasArt = false,
+  }) : durationMs = durationMs < 0 ? 0 : durationMs;
+
+  /// Cache key used by `EphemeralRemoteArtStore` to detect artwork changes.
+  String get effectiveArtKey {
+    final hash = artHash?.trim();
+    if (hash != null && hash.isNotEmpty) return '${id}_$hash';
+    return id;
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'artist': artist,
+        'album': album,
+        'durationMs': durationMs,
+        'artHash': artHash,
+        'hasArt': hasArt,
+      };
+
+  factory RemoteTrackInfo.fromJson(Map<String, dynamic> json) {
+    final rawArtHash = json['artHash']?.toString().trim();
+    final artHash =
+        (rawArtHash != null && rawArtHash.isNotEmpty) ? rawArtHash : null;
+
+    return RemoteTrackInfo(
+      id: _readString(json['id'] ?? json['trackId']),
+      title: _readString(json['title'], fallback: 'Sin título'),
+      artist: _readString(json['artist'], fallback: 'Artista desconocido'),
+      album: _readString(json['album']),
+      durationMs: _readNonNegInt(json['durationMs']),
+      artHash: artHash,
+      hasArt: json['hasArt'] == true,
+    );
+  }
+}
+
+/// Summary item for an upcoming track in the remote desktop queue.
+class RemoteQueueItem {
+  final String id;
+  final String title;
+  final String artist;
+  final int durationMs;
+
+  RemoteQueueItem({
+    required this.id,
+    required this.title,
+    required this.artist,
+    int durationMs = 0,
+  }) : durationMs = durationMs < 0 ? 0 : durationMs;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'artist': artist,
+        'durationMs': durationMs,
+      };
+
+  factory RemoteQueueItem.fromJson(Map<String, dynamic> json) {
+    return RemoteQueueItem(
+      id: _readString(json['id'] ?? json['trackId']),
+      title: _readString(json['title'], fallback: 'Sin título'),
+      artist: _readString(json['artist'], fallback: 'Artista desconocido'),
+      durationMs: _readNonNegInt(json['durationMs']),
+    );
+  }
+}
+
+/// Lightweight playback telemetry snapshot sent by the desktop host.
+class RemotePlaybackSnapshot {
+  final bool isPlaying;
+  final int positionMs;
+  final int durationMs;
+  final double volume;
+  final bool shuffle;
+  final String repeatMode;
+  final RemoteTrackInfo? currentTrack;
+  final List<RemoteQueueItem> upcomingQueue;
+  final int updatedAtMs;
+
+  RemotePlaybackSnapshot({
+    this.isPlaying = false,
+    int positionMs = 0,
+    int durationMs = 0,
+    double volume = 1.0,
+    this.shuffle = false,
+    this.repeatMode = 'off',
+    this.currentTrack,
+    List<RemoteQueueItem> upcomingQueue = const [],
+    int? updatedAtMs,
+  })  : positionMs = positionMs < 0 ? 0 : positionMs,
+        durationMs = durationMs < 0 ? 0 : durationMs,
+        volume = volume.isNaN ? 1.0 : volume.clamp(0.0, 1.0),
+        upcomingQueue = List.unmodifiable(upcomingQueue),
+        updatedAtMs = updatedAtMs ?? DateTime.now().toUtc().millisecondsSinceEpoch;
+
+  Map<String, dynamic> toJson() => {
+        'isPlaying': isPlaying,
+        'positionMs': positionMs,
+        'durationMs': durationMs,
+        'volume': volume,
+        'shuffle': shuffle,
+        'repeatMode': repeatMode,
+        'currentTrack': currentTrack?.toJson(),
+        'upcomingQueue': upcomingQueue.map((item) => item.toJson()).toList(),
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory RemotePlaybackSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawTrack = json['currentTrack'];
+    RemoteTrackInfo? track;
+    if (rawTrack is Map<String, dynamic>) {
+      track = RemoteTrackInfo.fromJson(rawTrack);
+    } else if (rawTrack is Map) {
+      track = RemoteTrackInfo.fromJson(Map<String, dynamic>.from(rawTrack));
+    }
+
+    final rawQueue = json['upcomingQueue'];
+    final List<RemoteQueueItem> queue = [];
+    if (rawQueue is List) {
+      for (final item in rawQueue) {
+        if (item is Map<String, dynamic>) {
+          queue.add(RemoteQueueItem.fromJson(item));
+        } else if (item is Map) {
+          queue.add(RemoteQueueItem.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+
+    final rawVolume = (json['volume'] as num?)?.toDouble() ?? 1.0;
+
+    return RemotePlaybackSnapshot(
+      isPlaying: json['isPlaying'] == true,
+      positionMs: _readNonNegInt(json['positionMs']),
+      durationMs: _readNonNegInt(json['durationMs']),
+      volume: rawVolume,
+      shuffle: json['shuffle'] == true,
+      repeatMode: _readString(json['repeatMode'], fallback: 'off'),
+      currentTrack: track,
+      upcomingQueue: queue,
+      updatedAtMs: _readNonNegInt(
+        json['updatedAtMs'],
+        fallback: DateTime.now().toUtc().millisecondsSinceEpoch,
+      ),
+    );
+  }
+}
+
+/// Supported remote-control command types.
+enum RemoteCommandType {
+  play,
+  pause,
+  togglePlayPause,
+  next,
+  previous,
+  seek,
+  setVolume,
+  skipToIndex,
+}
+
+/// Typed remote-control command with range-validated payload parameters.
+class RemoteCommand {
+  final RemoteCommandType type;
+  final int? positionMs;
+  final double? volume;
+  final int? index;
+
+  const RemoteCommand._({
+    required this.type,
+    this.positionMs,
+    this.volume,
+    this.index,
+  });
+
+  const RemoteCommand.play() : this._(type: RemoteCommandType.play);
+  const RemoteCommand.pause() : this._(type: RemoteCommandType.pause);
+  const RemoteCommand.togglePlayPause()
+      : this._(type: RemoteCommandType.togglePlayPause);
+  const RemoteCommand.next() : this._(type: RemoteCommandType.next);
+  const RemoteCommand.previous() : this._(type: RemoteCommandType.previous);
+
+  factory RemoteCommand.seek(int positionMs) {
+    return RemoteCommand._(
+      type: RemoteCommandType.seek,
+      positionMs: positionMs < 0 ? 0 : positionMs,
+    );
+  }
+
+  factory RemoteCommand.setVolume(double volume) {
+    final safe = volume.isNaN ? 1.0 : volume.clamp(0.0, 1.0);
+    return RemoteCommand._(
+      type: RemoteCommandType.setVolume,
+      volume: safe,
+    );
+  }
+
+  factory RemoteCommand.skipToIndex(int index) {
+    return RemoteCommand._(
+      type: RemoteCommandType.skipToIndex,
+      index: index < 0 ? 0 : index,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'type': type.name,
+        if (positionMs != null) 'positionMs': positionMs,
+        if (volume != null) 'volume': volume,
+        if (index != null) 'index': index,
+      };
+
+  factory RemoteCommand.fromJson(Map<String, dynamic> json) {
+    final rawType = _readString(json['type']);
+    final type = RemoteCommandType.values.firstWhere(
+      (e) => e.name == rawType,
+      orElse: () => throw FormatException('Unknown RemoteCommandType: $rawType'),
+    );
+
+    switch (type) {
+      case RemoteCommandType.play:
+        return const RemoteCommand.play();
+      case RemoteCommandType.pause:
+        return const RemoteCommand.pause();
+      case RemoteCommandType.togglePlayPause:
+        return const RemoteCommand.togglePlayPause();
+      case RemoteCommandType.next:
+        return const RemoteCommand.next();
+      case RemoteCommandType.previous:
+        return const RemoteCommand.previous();
+      case RemoteCommandType.seek:
+        return RemoteCommand.seek(_readNonNegInt(json['positionMs']));
+      case RemoteCommandType.setVolume:
+        final vol = (json['volume'] as num?)?.toDouble() ?? 1.0;
+        return RemoteCommand.setVolume(vol);
+      case RemoteCommandType.skipToIndex:
+        return RemoteCommand.skipToIndex(_readNonNegInt(json['index']));
+    }
+  }
+}
+
+String _readString(dynamic value, {String fallback = ''}) {
+  if (value == null) return fallback;
+  final str = value.toString();
+  return str.isEmpty ? fallback : str;
+}
+
+int _readNonNegInt(dynamic value, {int fallback = 0}) {
+  if (value is num) {
+    final v = value.toInt();
+    return v < 0 ? 0 : v;
+  }
+  return fallback;
+}
+
+DateTime? _parseUtcDate(dynamic value) {
+  if (value is String && value.trim().isNotEmpty) {
+    return DateTime.tryParse(value)?.toUtc();
+  }
+  return null;
+}

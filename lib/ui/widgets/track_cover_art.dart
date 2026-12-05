@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../../core/services/audio_player_service.dart';
@@ -15,6 +16,7 @@ class TrackCoverArt extends StatelessWidget {
   const TrackCoverArt({
     super.key,
     required this.coverPath,
+    this.memoryBytes,
     this.width,
     this.height,
     this.borderRadius = const BorderRadius.all(Radius.circular(8)),
@@ -27,6 +29,9 @@ class TrackCoverArt extends StatelessWidget {
 
   /// The raw file path or remote HTTP/HTTPS URL.
   final String? coverPath;
+
+  /// Optional in-memory image bytes (prioritized over [coverPath] when present).
+  final Uint8List? memoryBytes;
 
   /// Width constraint for the artwork container.
   final double? width;
@@ -69,6 +74,23 @@ class TrackCoverArt extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final bytes = memoryBytes;
+    if (bytes != null && bytes.isNotEmpty) {
+      return ClipRRect(
+        borderRadius: borderRadius,
+        child: SizedBox(
+          width: width,
+          height: height,
+          child: Image.memory(
+            bytes,
+            fit: fit,
+            cacheWidth: cacheWidth,
+            errorBuilder: (context, error, stackTrace) => _buildFallback(),
+          ),
+        ),
+      );
+    }
+
     final path = coverPath?.trim();
     if (path == null || path.isEmpty) {
       return ClipRRect(
