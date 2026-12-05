@@ -13,7 +13,10 @@ import '../database/local_database.dart';
 import '../models/playlist.dart';
 import '../models/track.dart';
 import '../utils/debug_logger.dart';
+import '../utils/platform_capabilities.dart';
 import 'orpheus_beacon_service.dart';
+import 'remote_control_models.dart';
+import 'remote_host_controller.dart';
 
 /// Lightweight embedded HTTP server providing local network synchronization
 /// and real-time audio streaming for Orpheus.
@@ -29,11 +32,13 @@ class LocalSyncServer {
   final Future<List<Track>> Function()? tracksProvider;
   final Future<Track?> Function(String trackId)? trackByIdProvider;
   final Future<List<Playlist>> Function()? playlistsProvider;
+  final RemoteHostController? remoteHostController;
   final String? _customDeviceName;
   final String? _customDeviceId;
 
   /// Default port for the Orpheus sync server.
   static const int kDefaultPort = 50505;
+  static const String kSessionTokenHeader = 'X-Orpheus-Session-Token';
 
   /// Chunk size for RandomAccessFile streaming (64 KB).
   static const int kStreamingChunkSize = 64 * 1024;
@@ -49,10 +54,14 @@ class LocalSyncServer {
     this.tracksProvider,
     this.trackByIdProvider,
     this.playlistsProvider,
+    this.remoteHostController,
     String? deviceName,
     String? deviceId,
   })  : _customDeviceName = deviceName,
         _customDeviceId = deviceId;
+
+  RemoteHostController get _remoteHost =>
+      remoteHostController ?? RemoteHostController.instance;
 
   /// Global singleton instance.
   static final LocalSyncServer instance = LocalSyncServer();
@@ -283,6 +292,14 @@ class LocalSyncServer {
     app.get('/api/v1/art/<trackId>', _handleArt);
     app.get('/api/v1/download/<trackId>', _handleDownload);
 
+    // LAN Remote Control endpoints (desktop host only)
+    app.post('/api/v1/remote/pair/request', _handleRemotePairRequest);
+    app.get('/api/v1/remote/pair/status', _handleRemotePairStatus);
+    app.get('/api/v1/remote/state', _handleRemoteState);
+    app.post('/api/v1/remote/command', _handleRemoteCommand);
+    app.get('/api/v1/remote/art', _handleRemoteArt);
+    app.post('/api/v1/remote/disconnect', _handleRemoteDisconnect);
+
     return app;
   }
 
@@ -299,6 +316,7 @@ class LocalSyncServer {
       'deviceName': deviceName,
       'platform': Platform.operatingSystem,
       'port': port,
+      'canBeControlled': PlatformCapabilities.canActAsRemoteHost,
       'timestamp': DateTime.now().toUtc().toIso8601String(),
     };
 
@@ -711,6 +729,237 @@ class LocalSyncServer {
     }
   }
 
+  // ── LAN Remote Control Handlers ───────────────────────────────────────────
+
+  Response? _guardDesktopHost() {
+    if (!PlatformCapabilities.canActAsRemoteHost) {
+      return Response.forbidden(
+        jsonEncode({
+          'error': 'Remote control host mode is only available on desktop.',
+        }),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    }
+    return null;
+  }
+
+  String? _extractSessionToken(Request request, [Map<String, dynamic>? body]) {
+    for (final entry in request.headers.entries) {
+      if (entry.key.toLowerCase() == kSessionTokenHeader.toLowerCase() &&
+          entry.value.trim().isNotEmpty) {
+        return entry.value.trim();
+      }
+    }
+    final queryToken = request.url.queryParameters['sessionToken']?.trim();
+    if (queryToken != null && queryToken.isNotEmpty) {
+      return queryToken;
+    }
+    final bodyToken = body?['sessionToken']?.toString().trim();
+    if (bodyToken != null && bodyToken.isNotEmpty) {
+      return bodyToken;
+    }
+    return null;
+  }
+
+  Response _unauthorizedResponse() {
+    return Response(
+      401,
+      body: jsonEncode({'error': 'Invalid or missing remote session token.'}),
+      headers: {'Content-Type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  Future<Response> _handleRemotePairRequest(Request request) async {
+    final forbidden = _guardDesktopHost();
+    if (forbidden != null) return forbidden;
+
+    Map<String, dynamic> body = const {};
+    try {
+      final raw = await request.readAsString();
+      if (raw.trim().isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          body = decoded;
+        }
+      }
+    } catch (_) {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Malformed JSON body'}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    }
+
+    final controllerPlatform =
+        (body['controllerPlatform'] ?? body['platform'] ?? '').toString();
+    final pairingReq = _remoteHost.submitPairingRequest(
+      controllerDeviceId:
+          (body['controllerDeviceId'] ?? body['deviceId'] ?? '').toString(),
+      controllerDeviceName:
+          (body['controllerDeviceName'] ?? body['deviceName'] ?? '')
+              .toString(),
+      controllerPlatform: controllerPlatform,
+    );
+
+    return Response.ok(
+      jsonEncode({
+        'requestId': pairingReq.requestId,
+        'status': RemoteSessionState.pendingApproval.name,
+        'expiresAt': pairingReq.expiresAt.toUtc().toIso8601String(),
+      }),
+      headers: {'Content-Type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  Response _handleRemotePairStatus(Request request) {
+    final forbidden = _guardDesktopHost();
+    if (forbidden != null) return forbidden;
+
+    final requestId = request.url.queryParameters['requestId']?.trim() ?? '';
+    if (requestId.isEmpty) {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Missing requestId query parameter'}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    }
+
+    final result = _remoteHost.getPairingStatus(requestId);
+    final payload = <String, dynamic>{
+      'requestId': requestId,
+      'status': result.state.name,
+    };
+    if (result.state == RemoteSessionState.connected &&
+        result.sessionToken != null) {
+      payload['sessionToken'] = result.sessionToken;
+      payload['hostDeviceId'] = deviceId;
+      payload['hostDeviceName'] = deviceName;
+      payload['hostPlatform'] = PlatformCapabilities.operatingSystem;
+      payload['port'] = port;
+    }
+
+    return Response.ok(
+      jsonEncode(payload),
+      headers: {'Content-Type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  Response _handleRemoteState(Request request) {
+    final forbidden = _guardDesktopHost();
+    if (forbidden != null) return forbidden;
+
+    final token = _extractSessionToken(request);
+    if (!_remoteHost.validateSessionToken(token)) {
+      return _unauthorizedResponse();
+    }
+
+    final snapshot = _remoteHost.buildSnapshot();
+    return Response.ok(
+      jsonEncode(snapshot.toJson()),
+      headers: {'Content-Type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  Future<Response> _handleRemoteCommand(Request request) async {
+    final forbidden = _guardDesktopHost();
+    if (forbidden != null) return forbidden;
+
+    Map<String, dynamic> body;
+    try {
+      final raw = await request.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) {
+        return Response(
+          400,
+          body: jsonEncode({'error': 'Expected JSON object body'}),
+          headers: {'Content-Type': 'application/json; charset=utf-8'},
+        );
+      }
+      body = decoded;
+    } catch (_) {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Malformed JSON body'}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    }
+
+    final token = _extractSessionToken(request, body);
+    if (!_remoteHost.validateSessionToken(token)) {
+      return _unauthorizedResponse();
+    }
+
+    try {
+      final commandMap = body['command'] is Map<String, dynamic>
+          ? body['command'] as Map<String, dynamic>
+          : body;
+      final command = RemoteCommand.fromJson(commandMap);
+      final snapshot = await _remoteHost.executeCommand(command);
+      return Response.ok(
+        jsonEncode(snapshot.toJson()),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    } on FormatException catch (e) {
+      return Response(
+        400,
+        body: jsonEncode({'error': e.message}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    } catch (e) {
+      return Response.internalServerError(
+        body: jsonEncode({'error': 'Command execution failed: $e'}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    }
+  }
+
+  Future<Response> _handleRemoteArt(Request request) async {
+    final forbidden = _guardDesktopHost();
+    if (forbidden != null) return forbidden;
+
+    final token = _extractSessionToken(request);
+    if (!_remoteHost.validateSessionToken(token)) {
+      return _unauthorizedResponse();
+    }
+
+    final art = await _remoteHost.readCurrentCoverArtBytes();
+    if (art == null || art.bytes.isEmpty) {
+      return Response(204);
+    }
+
+    return Response.ok(
+      art.bytes,
+      headers: {
+        'Content-Type': art.mimeType,
+        'Content-Length': art.bytes.length.toString(),
+        'Cache-Control': 'no-store',
+      },
+    );
+  }
+
+  Future<Response> _handleRemoteDisconnect(Request request) async {
+    final forbidden = _guardDesktopHost();
+    if (forbidden != null) return forbidden;
+
+    Map<String, dynamic>? body;
+    try {
+      final raw = await request.readAsString();
+      if (raw.trim().isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          body = decoded;
+        }
+      }
+    } catch (_) {}
+
+    final token = _extractSessionToken(request, body);
+    final disconnected = _remoteHost.disconnectSession(token: token);
+    return Response.ok(
+      jsonEncode({'status': disconnected ? 'disconnected' : 'ignored'}),
+      headers: {'Content-Type': 'application/json; charset=utf-8'},
+    );
+  }
+
   /// CORS Middleware enabling web or hybrid peer clients to reach endpoints.
   static Middleware _corsMiddleware() {
     return (Handler innerHandler) {
@@ -720,7 +969,7 @@ class LocalSyncServer {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
             'Access-Control-Allow-Headers':
-                'Origin, Content-Type, Range, X-Orpheus-SHA256',
+                'Origin, Content-Type, Range, X-Orpheus-SHA256, X-Orpheus-Session-Token',
             'Access-Control-Expose-Headers':
                 'Content-Range, Accept-Ranges, Content-Length, X-Orpheus-SHA256',
           });

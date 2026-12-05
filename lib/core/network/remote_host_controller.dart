@@ -1,0 +1,473 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+
+import '../models/track.dart';
+import '../services/audio_player_service.dart';
+import '../utils/platform_capabilities.dart';
+import 'remote_control_models.dart';
+
+/// Abstraction over the local desktop playback engine so [RemoteHostController]
+/// can be tested deterministically without initializing native libmpv.
+abstract class RemotePlayerAdapter {
+  bool get isPlaying;
+  Duration get position;
+  Duration get duration;
+  double get volume;
+  bool get shuffleEnabled;
+  PlayerRepeatMode get repeatMode;
+  Track? get currentTrack;
+  List<Track> get userQueue;
+  List<Track> get contextQueue;
+
+  Future<void> play();
+  Future<void> pause();
+  Future<void> next();
+  Future<void> previous();
+  Future<void> seek(Duration position);
+  Future<void> setVolume(double volume);
+  Future<void> playUserQueueItem(int index);
+  Future<void> playContextQueueItem(int relativeIndex);
+}
+
+class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
+  AudioPlayerService get _service => AudioPlayerService.instance;
+
+  @override
+  bool get isPlaying => _service.isPlaying;
+  @override
+  Duration get position => _service.position;
+  @override
+  Duration get duration => _service.duration;
+  @override
+  double get volume => _service.volume;
+  @override
+  bool get shuffleEnabled => _service.shuffleEnabled;
+  @override
+  PlayerRepeatMode get repeatMode => _service.repeatMode;
+  @override
+  Track? get currentTrack => _service.currentTrack;
+  @override
+  List<Track> get userQueue => _service.userQueue;
+  @override
+  List<Track> get contextQueue => _service.contextQueue;
+
+  @override
+  Future<void> play() => _service.play();
+  @override
+  Future<void> pause() => _service.pause();
+  @override
+  Future<void> next() => _service.next();
+  @override
+  Future<void> previous() => _service.previous();
+  @override
+  Future<void> seek(Duration position) => _service.seek(position);
+  @override
+  Future<void> setVolume(double volume) => _service.setVolume(volume);
+  @override
+  Future<void> playUserQueueItem(int index) => _service.playUserQueueItem(index);
+  @override
+  Future<void> playContextQueueItem(int relativeIndex) =>
+      _service.playContextQueueItem(relativeIndex);
+}
+
+/// Active paired mobile controller session on the desktop host.
+class RemoteActiveSession {
+  final String sessionToken;
+  final String controllerDeviceId;
+  final String controllerDeviceName;
+  final String controllerPlatform;
+  final DateTime connectedAt;
+  DateTime lastActivityAt;
+
+  RemoteActiveSession({
+    required this.sessionToken,
+    required this.controllerDeviceId,
+    required this.controllerDeviceName,
+    required this.controllerPlatform,
+    DateTime? connectedAt,
+    DateTime? lastActivityAt,
+  })  : connectedAt = connectedAt ?? DateTime.now().toUtc(),
+        lastActivityAt = lastActivityAt ?? DateTime.now().toUtc();
+}
+
+class _PairingOutcome {
+  RemoteSessionState state;
+  String? sessionToken;
+  final RemotePairingRequest request;
+
+  _PairingOutcome({
+    required this.state,
+    required this.request,
+  });
+}
+
+/// Desktop-only controller managing incoming LAN remote-control pairing,
+/// session authorization, playback snapshots, command execution, and ephemeral
+/// cover art bytes.
+class RemoteHostController {
+  static const int kMaxUpcomingQueueItems = 50;
+
+  static final RemoteHostController instance = RemoteHostController();
+
+  final RemotePlayerAdapter _player;
+  final Duration requestExpiration;
+  final DateTime Function() _now;
+  final Future<({Uint8List bytes, String mimeType})?> Function(Track track)?
+      coverArtReader;
+
+  final ValueNotifier<RemotePairingRequest?> pendingRequestNotifier =
+      ValueNotifier<RemotePairingRequest?>(null);
+  final ValueNotifier<RemoteActiveSession?> activeSessionNotifier =
+      ValueNotifier<RemoteActiveSession?>(null);
+
+  final Map<String, _PairingOutcome> _pairingOutcomes = {};
+  Timer? _expirationTimer;
+  bool _disposed = false;
+
+  RemoteHostController({
+    RemotePlayerAdapter? playerAdapter,
+    this.requestExpiration = RemotePairingRequest.kDefaultExpiration,
+    DateTime Function()? nowProvider,
+    this.coverArtReader,
+  })  : _player = playerAdapter ?? _AudioPlayerServiceAdapter(),
+        _now = nowProvider ?? DateTime.now;
+
+  RemotePairingRequest? get pendingRequest => pendingRequestNotifier.value;
+  RemoteActiveSession? get activeSession => activeSessionNotifier.value;
+  bool get hasActiveSession => activeSessionNotifier.value != null;
+
+  /// Registers a new pairing request from a mobile controller.
+  ///
+  /// Throws [StateError] if called on a non-desktop platform.
+  RemotePairingRequest submitPairingRequest({
+    required String controllerDeviceId,
+    required String controllerDeviceName,
+    required String controllerPlatform,
+  }) {
+    if (!PlatformCapabilities.canActAsRemoteHost) {
+      throw StateError(
+        'Solo los dispositivos de escritorio pueden aceptar control remoto.',
+      );
+    }
+
+    // Expire any stale previous pending request before accepting the new one.
+    final prev = pendingRequestNotifier.value;
+    if (prev != null) {
+      final outcome = _pairingOutcomes[prev.requestId];
+      if (outcome != null && outcome.state == RemoteSessionState.pendingApproval) {
+        outcome.state = RemoteSessionState.expired;
+      }
+    }
+
+    final nowUtc = _now().toUtc();
+    final request = RemotePairingRequest(
+      requestId: _generateHexToken(12),
+      controllerDeviceId: controllerDeviceId.trim().isNotEmpty
+          ? controllerDeviceId.trim()
+          : _generateHexToken(8),
+      controllerDeviceName: controllerDeviceName.trim().isNotEmpty
+          ? controllerDeviceName.trim()
+          : 'Dispositivo móvil',
+      controllerPlatform: controllerPlatform.trim().toLowerCase(),
+      createdAt: nowUtc,
+      expiresAt: nowUtc.add(requestExpiration),
+    );
+
+    _pairingOutcomes[request.requestId] = _PairingOutcome(
+      state: RemoteSessionState.pendingApproval,
+      request: request,
+    );
+    pendingRequestNotifier.value = request;
+
+    _expirationTimer?.cancel();
+    _expirationTimer = Timer(requestExpiration, () {
+      _expirePendingRequestIfNeeded(request.requestId);
+    });
+
+    _pruneOldOutcomes();
+    return request;
+  }
+
+  /// Approves [requestId], creates a new active session, and returns its token.
+  String? approvePairing(String requestId) {
+    final outcome = _pairingOutcomes[requestId];
+    if (outcome == null) return null;
+
+    if (outcome.state == RemoteSessionState.pendingApproval &&
+        outcome.request.isExpired(_now())) {
+      outcome.state = RemoteSessionState.expired;
+      if (pendingRequestNotifier.value?.requestId == requestId) {
+        pendingRequestNotifier.value = null;
+      }
+      return null;
+    }
+
+    if (outcome.state != RemoteSessionState.pendingApproval) {
+      return outcome.sessionToken;
+    }
+
+    final token = _generateHexToken(24);
+    outcome.state = RemoteSessionState.connected;
+    outcome.sessionToken = token;
+
+    _expirationTimer?.cancel();
+    _expirationTimer = null;
+
+    if (pendingRequestNotifier.value?.requestId == requestId) {
+      pendingRequestNotifier.value = null;
+    }
+
+    activeSessionNotifier.value = RemoteActiveSession(
+      sessionToken: token,
+      controllerDeviceId: outcome.request.controllerDeviceId,
+      controllerDeviceName: outcome.request.controllerDeviceName,
+      controllerPlatform: outcome.request.controllerPlatform,
+      connectedAt: _now().toUtc(),
+      lastActivityAt: _now().toUtc(),
+    );
+
+    return token;
+  }
+
+  /// Rejects [requestId] and notifies polling controllers.
+  bool rejectPairing(String requestId) {
+    final outcome = _pairingOutcomes[requestId];
+    if (outcome == null) return false;
+
+    if (outcome.state == RemoteSessionState.pendingApproval) {
+      outcome.state = RemoteSessionState.rejected;
+      _expirationTimer?.cancel();
+      _expirationTimer = null;
+      if (pendingRequestNotifier.value?.requestId == requestId) {
+        pendingRequestNotifier.value = null;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /// Returns the current pairing state (and `sessionToken` once approved).
+  ({RemoteSessionState state, String? sessionToken}) getPairingStatus(
+    String requestId,
+  ) {
+    final outcome = _pairingOutcomes[requestId];
+    if (outcome == null) {
+      return (state: RemoteSessionState.expired, sessionToken: null);
+    }
+
+    if (outcome.state == RemoteSessionState.pendingApproval &&
+        outcome.request.isExpired(_now())) {
+      outcome.state = RemoteSessionState.expired;
+      if (pendingRequestNotifier.value?.requestId == requestId) {
+        pendingRequestNotifier.value = null;
+      }
+    }
+
+    return (state: outcome.state, sessionToken: outcome.sessionToken);
+  }
+
+  /// Validates [token] against the active session and updates activity time.
+  bool validateSessionToken(String? token) {
+    if (!PlatformCapabilities.canActAsRemoteHost) return false;
+    final clean = token?.trim() ?? '';
+    if (clean.isEmpty) return false;
+    final session = activeSessionNotifier.value;
+    if (session == null || session.sessionToken != clean) return false;
+
+    session.lastActivityAt = _now().toUtc();
+    return true;
+  }
+
+  /// Disconnects the active session. If [token] is provided, only disconnects
+  /// when it matches the active session token.
+  bool disconnectSession({String? token}) {
+    final session = activeSessionNotifier.value;
+    if (session == null) return false;
+    if (token != null &&
+        token.trim().isNotEmpty &&
+        session.sessionToken != token.trim()) {
+      return false;
+    }
+    activeSessionNotifier.value = null;
+    return true;
+  }
+
+  /// Builds a lightweight telemetry snapshot of the current desktop player.
+  RemotePlaybackSnapshot buildSnapshot() {
+    final track = _player.currentTrack;
+    final upcoming = <RemoteQueueItem>[];
+
+    for (final t in _player.userQueue) {
+      if (upcoming.length >= kMaxUpcomingQueueItems) break;
+      upcoming.add(_toQueueItem(t));
+    }
+    for (final t in _player.contextQueue) {
+      if (upcoming.length >= kMaxUpcomingQueueItems) break;
+      upcoming.add(_toQueueItem(t));
+    }
+
+    final coverPath = track?.customMetadata.customCoverPath?.trim();
+    final hasArt = coverPath != null && coverPath.isNotEmpty;
+    final durMs = _player.duration.inMilliseconds > 0
+        ? _player.duration.inMilliseconds
+        : (track != null ? track.duration * 1000 : 0);
+
+    return RemotePlaybackSnapshot(
+      isPlaying: _player.isPlaying,
+      positionMs: _player.position.inMilliseconds,
+      durationMs: durMs,
+      volume: _player.volume,
+      shuffle: _player.shuffleEnabled,
+      repeatMode: _player.repeatMode.name,
+      currentTrack: track == null
+          ? null
+          : RemoteTrackInfo(
+              id: track.trackId,
+              title: track.displayTitle,
+              artist: track.displayArtist,
+              album: track.displayAlbum,
+              durationMs: track.duration * 1000,
+              artHash: hasArt ? _artHashFor(track.trackId, coverPath) : null,
+              hasArt: hasArt,
+            ),
+      upcomingQueue: upcoming,
+      updatedAtMs: _now().toUtc().millisecondsSinceEpoch,
+    );
+  }
+
+  /// Executes a typed [command] on the local desktop player and returns the
+  /// updated [RemotePlaybackSnapshot].
+  Future<RemotePlaybackSnapshot> executeCommand(RemoteCommand command) async {
+    switch (command.type) {
+      case RemoteCommandType.play:
+        await _player.play();
+        break;
+      case RemoteCommandType.pause:
+        await _player.pause();
+        break;
+      case RemoteCommandType.togglePlayPause:
+        if (_player.isPlaying) {
+          await _player.pause();
+        } else {
+          await _player.play();
+        }
+        break;
+      case RemoteCommandType.next:
+        await _player.next();
+        break;
+      case RemoteCommandType.previous:
+        await _player.previous();
+        break;
+      case RemoteCommandType.seek:
+        await _player.seek(Duration(milliseconds: command.positionMs ?? 0));
+        break;
+      case RemoteCommandType.setVolume:
+        await _player.setVolume(command.volume ?? 1.0);
+        break;
+      case RemoteCommandType.skipToIndex:
+        final targetIndex = command.index ?? 0;
+        final userLen = _player.userQueue.length;
+        if (targetIndex < userLen) {
+          await _player.playUserQueueItem(targetIndex);
+        } else {
+          final contextRelIndex = targetIndex - userLen;
+          if (contextRelIndex >= 0 &&
+              contextRelIndex < _player.contextQueue.length) {
+            await _player.playContextQueueItem(contextRelIndex);
+          }
+        }
+        break;
+    }
+    return buildSnapshot();
+  }
+
+  /// Reads the cover art bytes for the currently playing track directly into
+  /// memory without creating any extra disk cache.
+  Future<({Uint8List bytes, String mimeType})?> readCurrentCoverArtBytes() async {
+    final track = _player.currentTrack;
+    if (track == null) return null;
+
+    if (coverArtReader != null) {
+      return coverArtReader!(track);
+    }
+
+    final coverPath = track.customMetadata.customCoverPath?.trim();
+    if (coverPath == null || coverPath.isEmpty) return null;
+
+    final file = File(coverPath);
+    if (!await file.exists()) return null;
+
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty) return null;
+
+    return (bytes: bytes, mimeType: _mimeTypeForImage(coverPath));
+  }
+
+  void _expirePendingRequestIfNeeded(String requestId) {
+    if (_disposed) return;
+    final outcome = _pairingOutcomes[requestId];
+    if (outcome != null && outcome.state == RemoteSessionState.pendingApproval) {
+      outcome.state = RemoteSessionState.expired;
+      if (pendingRequestNotifier.value?.requestId == requestId) {
+        pendingRequestNotifier.value = null;
+      }
+    }
+  }
+
+  void _pruneOldOutcomes() {
+    if (_pairingOutcomes.length <= 20) return;
+    final keysToRemove = _pairingOutcomes.keys
+        .where((id) => id != pendingRequestNotifier.value?.requestId)
+        .take(_pairingOutcomes.length - 10)
+        .toList();
+    for (final k in keysToRemove) {
+      _pairingOutcomes.remove(k);
+    }
+  }
+
+  static RemoteQueueItem _toQueueItem(Track t) {
+    return RemoteQueueItem(
+      id: t.trackId,
+      title: t.displayTitle,
+      artist: t.displayArtist,
+      durationMs: t.duration * 1000,
+    );
+  }
+
+  static String _artHashFor(String trackId, String coverPath) {
+    return '${trackId.hashCode}_${coverPath.hashCode}';
+  }
+
+  static String _mimeTypeForImage(String filePath) {
+    final ext = p.extension(filePath).toLowerCase().replaceAll('.', '');
+    switch (ext) {
+      case 'png':
+        return 'image/png';
+      case 'webp':
+        return 'image/webp';
+      case 'gif':
+        return 'image/gif';
+      default:
+        return 'image/jpeg';
+    }
+  }
+
+  static String _generateHexToken(int byteCount) {
+    final rand = Random.secure();
+    final bytes = List<int>.generate(byteCount, (_) => rand.nextInt(256));
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _expirationTimer?.cancel();
+    _expirationTimer = null;
+    pendingRequestNotifier.dispose();
+    activeSessionNotifier.dispose();
+  }
+}

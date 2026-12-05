@@ -6,7 +6,9 @@ import 'dart:math';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
 
+import '../services/audio_player_service.dart';
 import '../utils/debug_logger.dart';
+import '../utils/platform_capabilities.dart';
 import 'local_sync_client.dart';
 import 'local_sync_server.dart';
 
@@ -20,6 +22,8 @@ class DiscoveredNode {
   final String version;
   final DateTime lastSeen;
   final bool isManual;
+  final bool canBeControlled;
+  final bool isPlaying;
 
   /// Alias indicating this node was pinned via manual IP/port connection.
   bool get isPinned => isManual;
@@ -33,6 +37,8 @@ class DiscoveredNode {
     required this.version,
     required this.lastSeen,
     this.isManual = false,
+    this.canBeControlled = false,
+    this.isPlaying = false,
   });
 
   /// Base HTTP URL to communicate with this node's sync server.
@@ -62,6 +68,8 @@ class DiscoveredNode {
       final platform = decoded['platform'] as String?;
       final port = decoded['port'] as int?;
       final version = (decoded['version'] as String?) ?? '1.0.0';
+      final canBeControlled = decoded['can_be_controlled'] == true;
+      final isPlaying = decoded['is_playing'] == true;
 
       if (deviceId == null ||
           deviceId.trim().isEmpty ||
@@ -81,6 +89,8 @@ class DiscoveredNode {
         address: senderAddress,
         version: version,
         lastSeen: timestamp ?? DateTime.now(),
+        canBeControlled: canBeControlled,
+        isPlaying: isPlaying,
       );
     } catch (_) {
       return null;
@@ -95,6 +105,8 @@ class DiscoveredNode {
         'device_name': deviceName,
         'platform': platform,
         'port': port,
+        'can_be_controlled': canBeControlled,
+        'is_playing': isPlaying,
       };
 
   DiscoveredNode copyWith({
@@ -106,6 +118,8 @@ class DiscoveredNode {
     String? version,
     DateTime? lastSeen,
     bool? isManual,
+    bool? canBeControlled,
+    bool? isPlaying,
   }) {
     return DiscoveredNode(
       deviceId: deviceId ?? this.deviceId,
@@ -116,6 +130,8 @@ class DiscoveredNode {
       version: version ?? this.version,
       lastSeen: lastSeen ?? this.lastSeen,
       isManual: isManual ?? this.isManual,
+      canBeControlled: canBeControlled ?? this.canBeControlled,
+      isPlaying: isPlaying ?? this.isPlaying,
     );
   }
 
@@ -161,6 +177,7 @@ class OrpheusBeaconService {
   final int maxManualPingFailures;
   final Future<NodePingResponse> Function(DiscoveredNode node)? manualPingProbe;
   final Future<List<NetworkInterface>> Function()? interfaceProvider;
+  final bool Function()? isPlayingProvider;
 
   RawDatagramSocket? _broadcastSocket;
   final Map<String, RawDatagramSocket> _interfaceBroadcastSockets = {};
@@ -207,6 +224,7 @@ class OrpheusBeaconService {
     this.maxManualPingFailures = kDefaultMaxManualPingFailures,
     this.manualPingProbe,
     this.interfaceProvider,
+    this.isPlayingProvider,
   })  : deviceId = deviceId ?? _generateRandomDeviceId(),
         _customDeviceName = deviceName ?? '',
         _customPlatform = platform ?? '';
@@ -377,6 +395,18 @@ class OrpheusBeaconService {
     _interfaceBroadcastSockets.clear();
   }
 
+  bool _resolveIsPlaying() {
+    final provider = isPlayingProvider;
+    if (provider != null) {
+      return provider();
+    }
+    try {
+      return AudioPlayerService.instance.isPlaying;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Uint8List _encodeBeaconPayload() {
     final payload = {
       'service': kServiceName,
@@ -385,6 +415,8 @@ class OrpheusBeaconService {
       'device_name': deviceName,
       'platform': platformName,
       'port': serverPort,
+      'can_be_controlled': PlatformCapabilities.canActAsRemoteHost,
+      'is_playing': _resolveIsPlaying(),
     };
     return Uint8List.fromList(utf8.encode(jsonEncode(payload)));
   }
