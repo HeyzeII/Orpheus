@@ -181,6 +181,10 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
             .resume()
             .then((_) => OrpheusBeaconService.instance.sendBeaconNow()),
       );
+    } else if (state == AppLifecycleState.detached) {
+      if (PlatformCapabilities.canActAsRemoteHost) {
+        RemoteHostController.instance.disconnectSession();
+      }
     }
   }
 
@@ -533,6 +537,10 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
             .resume()
             .then((_) => OrpheusBeaconService.instance.sendBeaconNow()),
       );
+    } else if (state == AppLifecycleState.detached) {
+      if (PlatformCapabilities.canActAsRemoteController) {
+        unawaited(RemoteControlCoordinator.instance.disconnect());
+      }
     }
   }
 
