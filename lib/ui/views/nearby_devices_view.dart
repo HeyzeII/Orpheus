@@ -3,16 +3,16 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/models/track.dart';
 import '../../core/network/local_sync_client.dart';
 import '../../core/network/local_sync_server.dart';
 import '../../core/network/orpheus_beacon_service.dart';
+import '../../core/network/remote_control_coordinator.dart';
 import '../../core/services/app_navigation_coordinator.dart';
-import '../../core/services/audio_player_service.dart';
-import '../../core/services/sync_download_manager.dart';
+import '../../core/utils/platform_capabilities.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/sync_progress_panel.dart';
+import 'remote_control_view.dart';
 
 /// Screen and modal view providing discovery, manual connection, and library
 /// browsing across Orpheus nodes on the local Wi-Fi / Ethernet network.
@@ -291,19 +291,8 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
     }
   }
 
-  void _openRemoteLibraryModal({
-    required String nodeName,
-    required LocalSyncClient client,
-  }) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => _RemoteLibrarySheet(
-        nodeName: nodeName,
-        client: client,
-      ),
-    );
+  void _openNodeInNexus(DiscoveredNode node) {
+    AppNavigationCoordinator.instance.navigateToNexusWithNode(context, node);
   }
 
   @override
@@ -724,94 +713,150 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
     );
   }
 
-  Widget _buildNodeCard(DiscoveredNode node) {
-    final client = LocalSyncClient.fromNode(node);
+  void _openRemoteControl(DiscoveredNode node) {
+    unawaited(
+      RemoteControlCoordinator.instance
+          .connectToHost(node)
+          .catchError((_) {}),
+    );
+    RemoteControlView.open(context, host: node);
+  }
 
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppTheme.bgSurface,
+  Widget _buildNodeCard(DiscoveredNode node) {
+    final showRemoteControlAction = PlatformCapabilities.canActAsRemoteController &&
+        PlatformCapabilities.isEligibleRemoteHostPlatform(node.platform) &&
+        node.canBeControlled;
+    return Material(
+      color: AppTheme.bgSurface,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppTheme.divider),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
+        onTap: () => _openNodeInNexus(node),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppTheme.divider),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: Colors.cyanAccent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(
-                  _platformIcon(node.platform),
-                  color: Colors.cyanAccent,
-                  size: 20,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      node.deviceName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: AppTheme.textPrimary,
-                      ),
+              Row(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: Colors.cyanAccent.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(8),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${node.address.address}:${node.port} • ${node.platform}',
-                      style: const TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 11,
-                        color: AppTheme.textSecondary,
+                    child: Icon(
+                      _platformIcon(node.platform),
+                      color: Colors.cyanAccent,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          node.deviceName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontFamily: 'Inter',
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: AppTheme.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${node.address.address}:${node.port} • ${node.platform}',
+                          style: const TextStyle(
+                            fontFamily: 'Inter',
+                            fontSize: 11,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (node.isPlaying) ...[
+                    Container(
+                      margin: const EdgeInsets.only(right: 6),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.accent.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Text(
+                        'Reproduciendo',
+                        style: TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.accent,
+                        ),
                       ),
                     ),
                   ],
-                ),
-              ),
-              IconButton(
-                icon: const Icon(Icons.network_ping_rounded, size: 18),
-                tooltip: 'Probar conexión',
-                color: AppTheme.textHint,
-                onPressed: () => _testPingNode(node),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: () => _openRemoteLibraryModal(
-                    nodeName: node.deviceName,
-                    client: client,
+                  IconButton(
+                    icon: const Icon(Icons.network_ping_rounded, size: 18),
+                    tooltip: 'Probar conexión',
+                    color: AppTheme.textHint,
+                    onPressed: () => _testPingNode(node),
                   ),
-                  icon: const Icon(Icons.library_music_rounded, size: 16),
-                  label: const Text('Explorar Biblioteca'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.accent,
-                    foregroundColor: AppTheme.bgDeep,
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      onPressed: () => _openNodeInNexus(node),
+                      icon: const Icon(Icons.library_music_rounded, size: 16),
+                      label: const Text('Explorar Biblioteca'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.accent,
+                        foregroundColor: AppTheme.bgDeep,
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
                     ),
                   ),
-                ),
+                  if (showRemoteControlAction) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => _openRemoteControl(node),
+                        icon: const Icon(Icons.cast_connected_rounded, size: 16),
+                        label: const Text('Controlar'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.accent,
+                          side: BorderSide(
+                            color: AppTheme.accent.withValues(alpha: 0.6),
+                          ),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -961,294 +1006,5 @@ class _NearbyDevicesViewState extends State<NearbyDevicesView> {
     if (lower.contains('android')) return Icons.phone_android_rounded;
     if (lower.contains('windows')) return Icons.desktop_windows_rounded;
     return Icons.devices_rounded;
-  }
-}
-
-/// Bottom sheet dialog displaying the remote node's media library with streaming
-/// playback and single/bulk download actions.
-class _RemoteLibrarySheet extends StatefulWidget {
-  const _RemoteLibrarySheet({
-    required this.nodeName,
-    required this.client,
-  });
-
-  final String nodeName;
-  final LocalSyncClient client;
-
-  @override
-  State<_RemoteLibrarySheet> createState() => _RemoteLibrarySheetState();
-}
-
-class _RemoteLibrarySheetState extends State<_RemoteLibrarySheet> {
-  bool _isLoading = true;
-  String? _error;
-  List<Track> _tracks = [];
-
-  @override
-  void initState() {
-    super.initState();
-    _fetchTracks();
-  }
-
-  Future<void> _fetchTracks() async {
-    setState(() {
-      _isLoading = true;
-      _error = null;
-    });
-
-    try {
-      final fetched = await widget.client.fetchLibrary();
-      if (mounted) {
-        setState(() {
-          _tracks = fetched;
-          _isLoading = false;
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = e.toString();
-          _isLoading = false;
-        });
-      }
-    }
-  }
-
-  void _downloadAll() {
-    if (_tracks.isEmpty) return;
-    SyncDownloadManager.instance.enqueueTracks(
-      _tracks,
-      client: widget.client,
-    );
-    AppToast.showText(
-      context,
-      'Descargando ${_tracks.length} canciones en segundo plano',
-      icon: Icons.download_done_rounded,
-    );
-  }
-
-  void _downloadSingle(Track track) {
-    SyncDownloadManager.instance.enqueueTrack(
-      track,
-      client: widget.client,
-    );
-    AppToast.showText(
-      context,
-      'Descargando "${track.displayTitle}"...',
-      icon: Icons.downloading_rounded,
-    );
-  }
-
-  void _playStream(Track track) {
-    AudioPlayerService.instance.loadPlaylist(
-      [track],
-      initialIndex: 0,
-      contextName: 'Streaming Red Local',
-    );
-    AppToast.showText(
-      context,
-      'Reproduciendo vía streaming local: ${track.displayTitle}',
-      icon: Icons.lan_rounded,
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      height: MediaQuery.of(context).size.height * 0.75,
-      decoration: const BoxDecoration(
-        color: AppTheme.bgSurface,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-      ),
-      child: Column(
-        children: [
-          // Drag handle
-          Center(
-            child: Container(
-              width: 36,
-              height: 4,
-              margin: const EdgeInsets.symmetric(vertical: 10),
-              decoration: BoxDecoration(
-                color: AppTheme.textHint.withValues(alpha: 0.3),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-          ),
-
-          // Header
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Biblioteca de ${widget.nodeName}',
-                        style: const TextStyle(
-                          fontFamily: 'Inter',
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _isLoading
-                            ? 'Cargando pistas...'
-                            : '${_tracks.length} canciones disponibles',
-                        style: const TextStyle(
-                          fontFamily: 'Inter',
-                          fontSize: 12,
-                          color: AppTheme.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (!_isLoading && _tracks.isNotEmpty)
-                  TextButton.icon(
-                    onPressed: _downloadAll,
-                    icon: const Icon(Icons.download_for_offline_rounded, size: 16),
-                    label: const Text('Descargar Todo'),
-                    style: TextButton.styleFrom(
-                      foregroundColor: AppTheme.accent,
-                    ),
-                  ),
-              ],
-            ),
-          ),
-
-          const Divider(color: AppTheme.divider, height: 1),
-
-          // Content
-          Expanded(
-            child: _isLoading
-                ? const Center(
-                    child: CircularProgressIndicator(
-                      valueColor: AlwaysStoppedAnimation<Color>(AppTheme.accent),
-                    ),
-                  )
-                : _error != null
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(20),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Icon(
-                                Icons.error_outline_rounded,
-                                size: 36,
-                                color: Colors.redAccent,
-                              ),
-                              const SizedBox(height: 10),
-                              Text(
-                                'Error al obtener biblioteca: $_error',
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  fontFamily: 'Inter',
-                                  fontSize: 12,
-                                  color: AppTheme.textSecondary,
-                                ),
-                              ),
-                              const SizedBox(height: 14),
-                              ElevatedButton(
-                                onPressed: _fetchTracks,
-                                child: const Text('Reintentar'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                    : _tracks.isEmpty
-                        ? const Center(
-                            child: Text(
-                              'El nodo no tiene pistas indexadas',
-                              style: TextStyle(color: AppTheme.textSecondary),
-                            ),
-                          )
-                        : ListView.separated(
-                            itemCount: _tracks.length,
-                            separatorBuilder: (_, __) =>
-                                const Divider(color: AppTheme.divider, height: 1),
-                            itemBuilder: (context, index) {
-                              final track = _tracks[index];
-                              return ListTile(
-                                leading: Container(
-                                  width: 42,
-                                  height: 42,
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.bgHover,
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: track.hasCustomMetadata &&
-                                          track.customMetadata.customCoverPath != null
-                                      ? ClipRRect(
-                                          borderRadius: BorderRadius.circular(6),
-                                          child: Image.network(
-                                            track.customMetadata.customCoverPath!,
-                                            fit: BoxFit.cover,
-                                            errorBuilder: (_, __, ___) =>
-                                                const Icon(
-                                              Icons.music_note_rounded,
-                                              color: AppTheme.textHint,
-                                            ),
-                                          ),
-                                        )
-                                      : const Icon(
-                                          Icons.music_note_rounded,
-                                          color: AppTheme.textHint,
-                                        ),
-                                ),
-                                title: Text(
-                                  track.displayTitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontFamily: 'Inter',
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: AppTheme.textPrimary,
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  '${track.displayArtist} • ${track.audioQuality}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontFamily: 'Inter',
-                                    fontSize: 11,
-                                    color: AppTheme.textSecondary,
-                                  ),
-                                ),
-                                trailing: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    IconButton(
-                                      icon: const Icon(
-                                        Icons.play_circle_outline_rounded,
-                                        color: Colors.cyanAccent,
-                                      ),
-                                      tooltip: 'Reproducir stream local',
-                                      onPressed: () => _playStream(track),
-                                    ),
-                                    IconButton(
-                                      icon: const Icon(
-                                        Icons.download_rounded,
-                                        color: AppTheme.textSecondary,
-                                      ),
-                                      tooltip: 'Descargar para offline',
-                                      onPressed: () => _downloadSingle(track),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
-          ),
-        ],
-      ),
-    );
   }
 }

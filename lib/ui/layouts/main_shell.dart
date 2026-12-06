@@ -8,11 +8,15 @@ import 'package:flutter/services.dart';
 
 import '../../core/models/track.dart';
 import '../../core/network/orpheus_beacon_service.dart';
+import '../../core/network/remote_control_coordinator.dart';
+import '../../core/network/remote_control_models.dart';
+import '../../core/network/remote_host_controller.dart';
 import '../../core/services/app_navigation_coordinator.dart';
 import '../../core/services/audio_handler.dart';
 import '../../core/services/audio_player_service.dart';
 import '../../core/services/audio_scanner.dart';
 import '../../core/services/permission_service.dart';
+import '../../core/utils/platform_capabilities.dart';
 import '../theme/app_theme.dart';
 import '../views/expanded_player_view.dart';
 import '../views/explore_view.dart';
@@ -20,6 +24,7 @@ import '../views/home_view.dart';
 import '../views/library_view.dart';
 import '../views/lyrics_view.dart';
 import '../views/nexus_view.dart';
+import '../views/remote_control_view.dart';
 import '../views/settings_view.dart';
 import '../widgets/app_toast.dart';
 import '../../core/services/desktop_window_service.dart';
@@ -27,6 +32,7 @@ import '../widgets/desktop_title_bar.dart';
 import '../widgets/marquee_text.dart';
 import '../widgets/orb_reactor/orb_reactor_view.dart';
 import '../widgets/player_bar.dart';
+import '../widgets/remote_control_prompts.dart';
 import '../widgets/sidebar.dart';
 import '../widgets/track_cover_art.dart';
 
@@ -48,6 +54,8 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
   NavDestination _selected = AppNavigationCoordinator.instance.currentDestination.value;
   bool _showLyrics = AppNavigationCoordinator.instance.desktopLyricsOpen.value;
   StreamSubscription<String>? _playbackErrorSub;
+  String? _shownPairingRequestId;
+  bool _pairingDialogOpen = false;
 
   void _toggleLyrics() => AppNavigationCoordinator.instance.toggleDesktopLyrics();
 
@@ -57,6 +65,9 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
     WidgetsBinding.instance.addObserver(this);
     AppNavigationCoordinator.instance.currentDestination.addListener(_onNavCoordinatorChanged);
     AppNavigationCoordinator.instance.desktopLyricsOpen.addListener(_onLyricsCoordinatorChanged);
+    if (PlatformCapabilities.canActAsRemoteHost) {
+      RemoteHostController.instance.pendingRequestNotifier.addListener(_onPendingPairingChanged);
+    }
     _playbackErrorSub = AudioPlayerService.instance.playbackErrorStream.listen((msg) {
       if (!mounted) return;
       AppToast.showText(
@@ -70,10 +81,57 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
   @override
   void dispose() {
     _playbackErrorSub?.cancel();
+    if (PlatformCapabilities.canActAsRemoteHost) {
+      RemoteHostController.instance.pendingRequestNotifier.removeListener(_onPendingPairingChanged);
+    }
     AppNavigationCoordinator.instance.currentDestination.removeListener(_onNavCoordinatorChanged);
     AppNavigationCoordinator.instance.desktopLyricsOpen.removeListener(_onLyricsCoordinatorChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _onPendingPairingChanged() {
+    if (!mounted || !PlatformCapabilities.canActAsRemoteHost) return;
+    final req = RemoteHostController.instance.pendingRequestNotifier.value;
+    if (req == null) {
+      if (_pairingDialogOpen) {
+        _pairingDialogOpen = false;
+        _shownPairingRequestId = null;
+        Navigator.of(context, rootNavigator: true).maybePop();
+      }
+      return;
+    }
+
+    if (_shownPairingRequestId == req.requestId || _pairingDialogOpen) return;
+    _shownPairingRequestId = req.requestId;
+    _pairingDialogOpen = true;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => RemotePairingApprovalDialog(
+          request: req,
+          onAccept: () {
+            RemoteHostController.instance.approvePairing(req.requestId);
+            if (_pairingDialogOpen) {
+              _pairingDialogOpen = false;
+              Navigator.of(dialogContext).pop();
+            }
+          },
+          onReject: () {
+            RemoteHostController.instance.rejectPairing(req.requestId);
+            if (_pairingDialogOpen) {
+              _pairingDialogOpen = false;
+              Navigator.of(dialogContext).pop();
+            }
+          },
+        ),
+      ).whenComplete(() {
+        _pairingDialogOpen = false;
+      });
+    });
   }
 
   void _onNavCoordinatorChanged() {
@@ -349,12 +407,19 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
   bool _expandedPlayerOpen = false;
   StreamSubscription<bool>? _notificationSub;
   StreamSubscription<String>? _playbackErrorSub;
+  StreamSubscription<List<DiscoveredNode>>? _beaconNodesSub;
+  bool _holdsMobileListeningLease = false;
+  final Set<String> _dismissedRemoteHostIds = {};
+  DiscoveredNode? _detectedPlayingHost;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     AppNavigationCoordinator.instance.currentDestination.addListener(_onMobileNavChanged);
+    if (PlatformCapabilities.canActAsRemoteController) {
+      _initMobileRemoteDetection();
+    }
     _playbackErrorSub = AudioPlayerService.instance.playbackErrorStream.listen((msg) {
       if (!mounted) return;
       AppToast.showText(
@@ -385,10 +450,55 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
   @override
   void dispose() {
     _playbackErrorSub?.cancel();
+    _beaconNodesSub?.cancel();
+    if (_holdsMobileListeningLease) {
+      _holdsMobileListeningLease = false;
+      OrpheusBeaconService.instance.releaseListening();
+    }
+    if (PlatformCapabilities.canActAsRemoteController) {
+      RemoteControlCoordinator.instance.sessionManager.stateNotifier
+          .removeListener(_onRemoteStateChanged);
+    }
     AppNavigationCoordinator.instance.currentDestination.removeListener(_onMobileNavChanged);
     _notificationSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _initMobileRemoteDetection() {
+    RemoteControlCoordinator.instance.sessionManager.stateNotifier
+        .addListener(_onRemoteStateChanged);
+    _beaconNodesSub = OrpheusBeaconService.instance.onNodesChanged.listen((nodes) {
+      _refreshDetectedPlayingHost(nodes);
+    });
+    _refreshDetectedPlayingHost(OrpheusBeaconService.instance.activeNodes);
+
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      _holdsMobileListeningLease = true;
+      unawaited(OrpheusBeaconService.instance.acquireListening());
+    }
+  }
+
+  void _onRemoteStateChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _refreshDetectedPlayingHost(List<DiscoveredNode> nodes) {
+    DiscoveredNode? match;
+    for (final node in nodes) {
+      if (PlatformCapabilities.isEligibleRemoteHostPlatform(node.platform) &&
+          node.canBeControlled &&
+          node.isPlaying &&
+          !_dismissedRemoteHostIds.contains(node.deviceId)) {
+        match = node;
+        break;
+      }
+    }
+    if (mounted && match?.deviceId != _detectedPlayingHost?.deviceId) {
+      setState(() => _detectedPlayingHost = match);
+    }
   }
 
   void _onMobileNavChanged() {
@@ -537,6 +647,80 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
                   ],
                 ),
               ),
+
+              // ── Mobile LAN Remote Detection / Active Session Pill ───────────
+              if (PlatformCapabilities.canActAsRemoteController)
+                ValueListenableBuilder<RemoteSessionState>(
+                  valueListenable:
+                      RemoteControlCoordinator.instance.sessionManager.stateNotifier,
+                  builder: (context, remoteState, _) {
+                    final bottomOffset =
+                        panelH + 22 + MediaQuery.of(context).padding.bottom;
+                    if (remoteState == RemoteSessionState.disconnected &&
+                        _detectedPlayingHost != null) {
+                      final host = _detectedPlayingHost!;
+                      return Positioned(
+                        bottom: bottomOffset,
+                        left: 12,
+                        right: 12,
+                        child: RemoteHostDetectionBanner(
+                          node: host,
+                          onDismiss: () {
+                            setState(() {
+                              _dismissedRemoteHostIds.add(host.deviceId);
+                              _detectedPlayingHost = null;
+                            });
+                          },
+                          onConnect: () {
+                            unawaited(
+                              RemoteControlCoordinator.instance
+                                  .connectToHost(host)
+                                  .catchError((_) {}),
+                            );
+                            RemoteControlView.open(context, host: host);
+                          },
+                        ),
+                      );
+                    }
+
+                    if (remoteState == RemoteSessionState.connected ||
+                        remoteState == RemoteSessionState.reconnecting ||
+                        remoteState == RemoteSessionState.pendingApproval) {
+                      final hostName = RemoteControlCoordinator
+                              .instance.activeHost?.deviceName ??
+                          'Escritorio';
+                      return Positioned(
+                        bottom: bottomOffset,
+                        right: 16,
+                        child: ActionChip(
+                          avatar: Icon(
+                            remoteState == RemoteSessionState.reconnecting
+                                ? Icons.sync_problem_rounded
+                                : Icons.cast_connected_rounded,
+                            size: 16,
+                            color: AppTheme.accent,
+                          ),
+                          label: Text(
+                            'Controlando: $hostName',
+                            style: const TextStyle(
+                              fontFamily: 'Inter',
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                          backgroundColor: AppTheme.bgSurface.withValues(alpha: 0.94),
+                          side: BorderSide(
+                            color: AppTheme.accent.withValues(alpha: 0.45),
+                          ),
+                          onPressed: () => RemoteControlView.open(context),
+                        ),
+                      );
+                    }
+
+                    return const SizedBox.shrink();
+                  },
+                ),
 
               // ── Unified Glassmorphic Floating Pill Panel ────────────────────
               Positioned(

@@ -809,14 +809,18 @@ class OrpheusBeaconService {
           ? ping.deviceId.trim()
           : NodePingResponse.fallbackDeviceId(resolvedAddress.address, port);
 
+      final resolvedPlatform = ping.platform.trim().isNotEmpty
+          ? ping.platform.trim()
+          : 'unknown';
+      final canControl = ping.raw['canBeControlled'] == true ||
+          PlatformCapabilities.isEligibleRemoteHostPlatform(resolvedPlatform);
+
       final node = DiscoveredNode(
         deviceId: resolvedId,
         deviceName: ping.deviceName.trim().isNotEmpty
             ? ping.deviceName.trim()
             : resolvedAddress.address,
-        platform: ping.platform.trim().isNotEmpty
-            ? ping.platform.trim()
-            : 'unknown',
+        platform: resolvedPlatform,
         port: port,
         address: resolvedAddress,
         version: ping.version.trim().isNotEmpty
@@ -824,6 +828,7 @@ class OrpheusBeaconService {
             : kProtocolVersion,
         lastSeen: DateTime.now(),
         isManual: true,
+        canBeControlled: canControl,
       );
 
       final merged = addOrUpdateNode(node);
