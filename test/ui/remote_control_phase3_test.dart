@@ -10,6 +10,7 @@ import 'package:orpheus/core/network/remote_control_models.dart';
 import 'package:orpheus/core/network/remote_control_session_manager.dart';
 import 'package:orpheus/core/utils/platform_capabilities.dart';
 import 'package:orpheus/ui/views/nearby_devices_view.dart';
+import 'package:orpheus/ui/views/nexus_view.dart';
 import 'package:orpheus/ui/views/remote_control_view.dart';
 import 'package:orpheus/ui/widgets/remote_control_prompts.dart';
 import 'package:orpheus/ui/widgets/track_cover_art.dart';
@@ -237,6 +238,62 @@ void main() {
         await LocalSyncServer.instance.stop();
         beacon.dispose();
       });
+    });
+
+    testWidgets('NexusView shows Controlar reproducción on mobile for eligible desktop host', (tester) async {
+      PlatformCapabilities.setOperatingSystemOverride('android');
+
+      final beacon = OrpheusBeaconService(deviceId: 'self-mob-nx', platform: 'android');
+      beacon.addOrUpdateNode(_makeDesktopNode(id: 'desk-nx', name: 'Linux Studio', platform: 'linux'));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: NexusView(
+              beaconService: beacon,
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.text('Linux Studio'), findsOneWidget);
+      expect(find.text('Controlar reproducción'), findsOneWidget);
+
+      await tester.runAsync(() async {
+        beacon.dispose();
+      });
+    });
+
+    testWidgets('Popping RemoteControlView returns cleanly to underlying route', (tester) async {
+      PlatformCapabilities.setOperatingSystemOverride('android');
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  onPressed: () => RemoteControlView.open(
+                    ctx,
+                    host: _makeDesktopNode(name: 'PC Hogar'),
+                  ),
+                  child: const Text('Abrir Control'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Abrir Control'));
+      await tester.pumpAndSettle();
+      expect(find.text('PC Hogar'), findsOneWidget);
+
+      // Simulate system back pop
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Abrir Control'), findsOneWidget);
     });
   });
 }

@@ -181,6 +181,17 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
             .resume()
             .then((_) => OrpheusBeaconService.instance.sendBeaconNow()),
       );
+      if (PlatformCapabilities.canActAsRemoteController &&
+          RemoteControlCoordinator.instance.state !=
+              RemoteSessionState.disconnected) {
+        unawaited(
+          RemoteControlCoordinator.instance.sessionManager.refreshSnapshot(),
+        );
+        if (mounted) {
+          setState(() {});
+        }
+        WidgetsBinding.instance.scheduleFrame();
+      }
     } else if (state == AppLifecycleState.detached) {
       if (PlatformCapabilities.canActAsRemoteHost) {
         RemoteHostController.instance.disconnectSession();
@@ -537,6 +548,17 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
             .resume()
             .then((_) => OrpheusBeaconService.instance.sendBeaconNow()),
       );
+      if (PlatformCapabilities.canActAsRemoteController &&
+          RemoteControlCoordinator.instance.state !=
+              RemoteSessionState.disconnected) {
+        unawaited(
+          RemoteControlCoordinator.instance.sessionManager.refreshSnapshot(),
+        );
+        if (mounted) {
+          setState(() {});
+        }
+        WidgetsBinding.instance.scheduleFrame();
+      }
     } else if (state == AppLifecycleState.detached) {
       if (PlatformCapabilities.canActAsRemoteController) {
         unawaited(RemoteControlCoordinator.instance.disconnect());
@@ -548,28 +570,33 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
 
   Future<void> _openExpandedPlayer() async {
     setState(() => _expandedPlayerOpen = true);
-    await showGeneralDialog(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: 'Dismiss',
-      barrierColor: Colors.black.withAlpha(128),
-      transitionDuration: const Duration(milliseconds: 220),
-      pageBuilder: (ctx, _, __) => const ExpandedPlayerView(),
-      transitionBuilder: (ctx, animation, _, child) {
-        return SlideTransition(
-          position: Tween<Offset>(
-            begin: const Offset(0, 1),
-            end: Offset.zero,
-          ).animate(CurvedAnimation(
-            parent: animation,
-            curve: Curves.fastOutSlowIn,
-          )),
-          child: child,
-        );
-      },
-    );
-    if (mounted && _expandedPlayerOpen) {
-      setState(() => _expandedPlayerOpen = false);
+    try {
+      await showGeneralDialog(
+        context: context,
+        barrierDismissible: true,
+        barrierLabel: 'Dismiss',
+        barrierColor: Colors.black.withAlpha(128),
+        transitionDuration: const Duration(milliseconds: 220),
+        pageBuilder: (ctx, _, __) => const ExpandedPlayerView(),
+        transitionBuilder: (ctx, animation, _, child) {
+          return SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 1),
+              end: Offset.zero,
+            ).animate(CurvedAnimation(
+              parent: animation,
+              curve: Curves.fastOutSlowIn,
+            )),
+            child: child,
+          );
+        },
+      );
+    } finally {
+      if (mounted && _expandedPlayerOpen) {
+        setState(() => _expandedPlayerOpen = false);
+      } else {
+        _expandedPlayerOpen = false;
+      }
     }
   }
 
@@ -611,7 +638,11 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
 
           // 1. Close expanded player dialog if open
           if (_expandedPlayerOpen) {
-            Navigator.of(context).pop();
+            _expandedPlayerOpen = false;
+            final nav = Navigator.of(context);
+            if (nav.canPop()) {
+              nav.pop();
+            }
             return;
           }
 

@@ -8,10 +8,16 @@ import 'package:flutter/services.dart';
 
 import '../../core/database/local_database.dart';
 import '../../core/models/models.dart';
+import '../../core/network/orpheus_beacon_service.dart';
+import '../../core/network/remote_control_coordinator.dart';
+import '../../core/network/remote_control_models.dart';
 import '../../core/services/audio_handler.dart';
 import '../../core/services/audio_player_service.dart';
 import '../../core/services/audio_scanner.dart';
+import '../../core/utils/platform_capabilities.dart';
 import '../theme/app_theme.dart';
+import 'nearby_devices_view.dart';
+import 'remote_control_view.dart';
 import '../widgets/add_to_playlist_sheet.dart';
 import '../widgets/animated_equalizer.dart';
 import '../widgets/app_toast.dart';
@@ -587,6 +593,128 @@ class _MobileVerticalLayoutState extends State<_MobileVerticalLayout> {
     }
   }
 
+  Future<void> _openRemoteControlQuickPicker(BuildContext context) async {
+    final state = RemoteControlCoordinator.instance.state;
+    if (state == RemoteSessionState.connected ||
+        state == RemoteSessionState.reconnecting ||
+        state == RemoteSessionState.pendingApproval) {
+      await RemoteControlView.open(context);
+      return;
+    }
+
+    final hosts = OrpheusBeaconService.instance.activeNodes
+        .where(
+          (n) =>
+              PlatformCapabilities.isEligibleRemoteHostPlatform(n.platform) &&
+              n.canBeControlled,
+        )
+        .toList();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.bgSurface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Control remoto LAN',
+                  style: TextStyle(
+                    fontFamily: 'Inter',
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Selecciona una computadora con Orpheus en tu red local.',
+                  style: TextStyle(
+                    fontFamily: 'Inter',
+                    fontSize: 12.5,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (hosts.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      'No se detectaron computadoras activas en este momento.',
+                      style: TextStyle(
+                        fontFamily: 'Inter',
+                        fontSize: 12.5,
+                        color: AppTheme.textHint,
+                      ),
+                    ),
+                  )
+                else
+                  for (final host in hosts)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(
+                        Icons.computer_rounded,
+                        color: AppTheme.accent,
+                      ),
+                      title: Text(
+                        host.deviceName,
+                        style: const TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '${host.address.address}:${host.port} • ${host.platform}',
+                        style: const TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 11.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                      trailing: const Icon(
+                        Icons.chevron_right_rounded,
+                        color: AppTheme.textSecondary,
+                      ),
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        unawaited(
+                          RemoteControlCoordinator.instance
+                              .connectToHost(host)
+                              .catchError((_) {}),
+                        );
+                        RemoteControlView.open(context, host: host);
+                      },
+                    ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.of(sheetCtx).pop();
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const NearbyDevicesView(),
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.lan_rounded, size: 17),
+                  label: const Text('Buscar dispositivos / Conectar por IP'),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final track = widget.track;
@@ -693,6 +821,29 @@ class _MobileVerticalLayoutState extends State<_MobileVerticalLayout> {
                                   );
                                 }
                               },
+                            );
+                          },
+                        ),
+                      if (PlatformCapabilities.canActAsRemoteController)
+                        ValueListenableBuilder<RemoteSessionState>(
+                          valueListenable: RemoteControlCoordinator
+                              .instance.sessionManager.stateNotifier,
+                          builder: (context, remoteState, _) {
+                            final isActive = remoteState ==
+                                    RemoteSessionState.connected ||
+                                remoteState == RemoteSessionState.reconnecting ||
+                                remoteState ==
+                                    RemoteSessionState.pendingApproval;
+                            return IconButton(
+                              icon: Icon(
+                                Icons.cast_connected_rounded,
+                                size: 21,
+                                color:
+                                    isActive ? AppTheme.accent : Colors.white70,
+                              ),
+                              tooltip: 'Control remoto LAN',
+                              onPressed: () =>
+                                  _openRemoteControlQuickPicker(context),
                             );
                           },
                         ),

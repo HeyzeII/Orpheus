@@ -6,14 +6,17 @@ import '../../core/models/track.dart';
 import '../../core/network/local_sync_client.dart';
 import '../../core/network/local_sync_server.dart';
 import '../../core/network/orpheus_beacon_service.dart';
+import '../../core/network/remote_control_coordinator.dart';
 import '../../core/services/app_navigation_coordinator.dart';
 import '../../core/services/audio_player_service.dart';
 import '../../core/services/sync_download_manager.dart';
+import '../../core/utils/platform_capabilities.dart';
 import '../theme/app_theme.dart';
 import '../widgets/add_to_playlist_sheet.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/track_cover_art.dart';
 import '../widgets/video_badge.dart';
+import 'remote_control_view.dart';
 
 /// Helper grouping for albums in the remote catalog.
 class _RemoteAlbumGroup {
@@ -668,6 +671,43 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
           ),
           const SizedBox(height: 14),
           _buildNodeSelectorPills(),
+          if (PlatformCapabilities.canActAsRemoteController &&
+              _selectedNode != null &&
+              PlatformCapabilities.isEligibleRemoteHostPlatform(
+                _selectedNode!.platform,
+              ) &&
+              _selectedNode!.canBeControlled) ...[
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: () {
+                  final host = _selectedNode!;
+                  unawaited(
+                    RemoteControlCoordinator.instance
+                        .connectToHost(host)
+                        .catchError((_) {}),
+                  );
+                  RemoteControlView.open(context, host: host);
+                },
+                icon: const Icon(Icons.cast_connected_rounded, size: 16),
+                label: const Text('Controlar reproducción'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: AppTheme.accent,
+                  side: BorderSide(
+                    color: AppTheme.accent.withValues(alpha: 0.55),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
