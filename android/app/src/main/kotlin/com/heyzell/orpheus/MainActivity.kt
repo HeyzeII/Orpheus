@@ -5,21 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import com.ryanheise.audioservice.AudioServiceActivity
-import io.flutter.embedding.android.RenderMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : AudioServiceActivity() {
-
-    override fun getRenderMode(): RenderMode = RenderMode.texture
-
-    override fun onResume() {
-        super.onResume()
-        window?.decorView?.apply {
-            requestLayout()
-            invalidate()
-        }
-    }
 
     companion object {
         // Must exactly match AudioServiceConfig.androidNotificationChannelId in main.dart.

@@ -673,7 +673,6 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
           // ── Content scrolls freely beneath the floating glass pill ──────────
           body: Stack(
             children: [
-              // Main page views — padded so content ends above the panel.
               Positioned.fill(
                 child: IndexedStack(
                   index: _currentIndex,
@@ -689,20 +688,18 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
 
               // ── Mobile LAN Remote Detection / Active Session Pill ───────────
               if (PlatformCapabilities.canActAsRemoteController)
-                ValueListenableBuilder<RemoteSessionState>(
-                  valueListenable:
-                      RemoteControlCoordinator.instance.sessionManager.stateNotifier,
-                  builder: (context, remoteState, _) {
-                    final bottomOffset =
-                        panelH + 22 + MediaQuery.of(context).padding.bottom;
-                    if (remoteState == RemoteSessionState.disconnected &&
-                        _detectedPlayingHost != null) {
-                      final host = _detectedPlayingHost!;
-                      return Positioned(
-                        bottom: bottomOffset,
-                        left: 12,
-                        right: 12,
-                        child: RemoteHostDetectionBanner(
+                Positioned(
+                  bottom: panelH + 22 + MediaQuery.of(context).padding.bottom,
+                  left: 12,
+                  right: 12,
+                  child: ValueListenableBuilder<RemoteSessionState>(
+                    valueListenable:
+                        RemoteControlCoordinator.instance.sessionManager.stateNotifier,
+                    builder: (context, remoteState, _) {
+                      if (remoteState == RemoteSessionState.disconnected &&
+                          _detectedPlayingHost != null) {
+                        final host = _detectedPlayingHost!;
+                        return RemoteHostDetectionBanner(
                           node: host,
                           onDismiss: () {
                             setState(() {
@@ -718,47 +715,46 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
                             );
                             RemoteControlView.open(context, host: host);
                           },
-                        ),
-                      );
-                    }
+                        );
+                      }
 
-                    if (remoteState == RemoteSessionState.connected ||
-                        remoteState == RemoteSessionState.reconnecting ||
-                        remoteState == RemoteSessionState.pendingApproval) {
-                      final hostName = RemoteControlCoordinator
-                              .instance.activeHost?.deviceName ??
-                          'Escritorio';
-                      return Positioned(
-                        bottom: bottomOffset,
-                        right: 16,
-                        child: ActionChip(
-                          avatar: Icon(
-                            remoteState == RemoteSessionState.reconnecting
-                                ? Icons.sync_problem_rounded
-                                : Icons.cast_connected_rounded,
-                            size: 16,
-                            color: AppTheme.accent,
-                          ),
-                          label: Text(
-                            'Controlando: $hostName',
-                            style: const TextStyle(
-                              fontFamily: 'Inter',
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: AppTheme.textPrimary,
+                      if (remoteState == RemoteSessionState.connected ||
+                          remoteState == RemoteSessionState.reconnecting ||
+                          remoteState == RemoteSessionState.pendingApproval) {
+                        final hostName = RemoteControlCoordinator
+                                .instance.activeHost?.deviceName ??
+                            'Escritorio';
+                        return Align(
+                          alignment: Alignment.centerRight,
+                          child: ActionChip(
+                            avatar: Icon(
+                              remoteState == RemoteSessionState.reconnecting
+                                  ? Icons.sync_problem_rounded
+                                  : Icons.cast_connected_rounded,
+                              size: 16,
+                              color: AppTheme.accent,
                             ),
+                            label: Text(
+                              'Controlando: $hostName',
+                              style: const TextStyle(
+                                fontFamily: 'Inter',
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: AppTheme.textPrimary,
+                              ),
+                            ),
+                            backgroundColor: AppTheme.bgSurface.withValues(alpha: 0.94),
+                            side: BorderSide(
+                              color: AppTheme.accent.withValues(alpha: 0.45),
+                            ),
+                            onPressed: () => RemoteControlView.open(context),
                           ),
-                          backgroundColor: AppTheme.bgSurface.withValues(alpha: 0.94),
-                          side: BorderSide(
-                            color: AppTheme.accent.withValues(alpha: 0.45),
-                          ),
-                          onPressed: () => RemoteControlView.open(context),
-                        ),
-                      );
-                    }
+                        );
+                      }
 
-                    return const SizedBox.shrink();
-                  },
+                      return const SizedBox.shrink();
+                    },
+                  ),
                 ),
 
               // ── Unified Glassmorphic Floating Pill Panel ────────────────────

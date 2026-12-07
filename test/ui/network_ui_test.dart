@@ -464,5 +464,55 @@ void main() {
 
       await beaconService.dispose();
     });
+
+    testWidgets('Tapping a discovered node navigates directly to Modo Nexus with node preselected',
+        (tester) async {
+      AppNavigationCoordinator.instance.currentDestination.value =
+          NavDestination.settings;
+      AppNavigationCoordinator.instance.pendingNexusNode.value = null;
+
+      final beaconService = OrpheusBeaconService(
+        deviceId: 'local-viewer-id',
+        manualKeepAliveInterval: const Duration(hours: 1),
+      );
+
+      final peerNode = DiscoveredNode(
+        deviceId: 'peer-mac-01',
+        deviceName: 'MacBook-Studio',
+        platform: 'macos',
+        port: 50505,
+        address: InternetAddress('192.168.1.12'),
+        version: '1.0.0',
+        lastSeen: DateTime.now(),
+      );
+      beaconService.addOrUpdateNode(peerNode);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: NearbyDevicesView(
+            beaconService: beaconService,
+            autoStartScan: false,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Explorar Biblioteca'));
+      await tester.pumpAndSettle();
+
+      expect(
+        AppNavigationCoordinator.instance.currentDestination.value,
+        equals(NavDestination.nexus),
+      );
+      expect(
+        AppNavigationCoordinator.instance.pendingNexusNode.value?.deviceId,
+        equals('peer-mac-01'),
+      );
+
+      await beaconService.dispose();
+      AppNavigationCoordinator.instance.pendingNexusNode.value = null;
+      AppNavigationCoordinator.instance.currentDestination.value =
+          NavDestination.home;
+    });
   });
 }

@@ -17,7 +17,6 @@ import 'core/services/audio_handler.dart';
 import 'core/services/audio_player_service.dart';
 import 'core/services/desktop_window_service.dart';
 import 'core/services/linux_mpris_service.dart';
-import 'core/services/permission_service.dart';
 import 'core/services/widget_sync_service.dart';
 import 'core/utils/debug_logger.dart';
 import 'ui/layouts/main_shell.dart';
@@ -210,7 +209,6 @@ Future<void> _startApp() async {
 
     // Background tasks scheduled post-UI mount
     Future.delayed(const Duration(seconds: 2), () {
-      PermissionService.requestNotificationPermission();
       AlbumArtFetcherService.instance.processLibrary();
       AudioAcousticScanner.instance.start();
     });

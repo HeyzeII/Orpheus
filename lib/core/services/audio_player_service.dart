@@ -12,6 +12,7 @@ import '../models/playback_state.dart' as local;
 import '../models/track.dart';
 import '../utils/debug_logger.dart';
 import 'audio_analytics_service.dart';
+import 'permission_service.dart';
 
 enum PlayerRepeatMode {
   off,
@@ -108,6 +109,7 @@ class AudioPlayerService {
 
   /// Suppresses the "pause -> save" listener during the hydration phase.
   bool _hydrating = false;
+  bool _isHydratedSession = false;
   bool _disposed = false;
 
   // ── Stream Controllers ─────────────────────────────────────────────────────
@@ -243,11 +245,7 @@ class AudioPlayerService {
 
     _subscriptions.add(_player.stream.error.listen((err) {
       if (_disposed) return;
-      DebugLogger.log('AudioPlayerService: Error recibido de libmpv: $err');
-      final current = _currentTrack;
-      if (current != null && !_hasPlaybackStarted) {
-        _handlePlaybackFailure(current, reason: 'Error de libmpv: $err');
-      }
+      _handleLibmpvError(err);
     }));
   }
 
@@ -573,6 +571,7 @@ class AudioPlayerService {
   }
 
   Future<void> play() async {
+    _isHydratedSession = false;
     _isExplicitlyPaused = false;
     if (Platform.environment.containsKey('FLUTTER_TEST')) return;
     await _safeSetActive(true);
@@ -1185,6 +1184,7 @@ class AudioPlayerService {
   }
 
   Future<void> _openTrack(Track track) async {
+    _isHydratedSession = false;
     if (_currentTrack != null && _currentTrack!.trackId != track.trackId) {
       _checkAndRecordPrematureSkip(_currentTrack, position, duration);
     }
@@ -1314,6 +1314,37 @@ class AudioPlayerService {
     });
   }
 
+  void _handleLibmpvError(String err) {
+    DebugLogger.log('AudioPlayerService: Error recibido de libmpv: $err');
+    if (_hydrating || _isHydratedSession) {
+      _hydrating = false;
+      _isHydratedSession = false;
+      _currentTrack = null;
+      _notifyState();
+      return;
+    }
+    final current = _currentTrack;
+    if (current != null && !_hasPlaybackStarted) {
+      _handlePlaybackFailure(current, reason: 'Error de libmpv: $err');
+    }
+  }
+
+  @visibleForTesting
+  void setHydrationStateForTest({
+    required Track? track,
+    bool hydrating = false,
+    bool isHydratedSession = false,
+  }) {
+    _currentTrack = track;
+    _hydrating = hydrating;
+    _isHydratedSession = isHydratedSession;
+  }
+
+  @visibleForTesting
+  void triggerLibmpvErrorForTest(String err) {
+    _handleLibmpvError(err);
+  }
+
   @visibleForTesting
   void triggerPlaybackFailureForTest(Track track, {required String reason}) {
     _handlePlaybackFailure(track, reason: reason);
@@ -1387,15 +1418,29 @@ class AudioPlayerService {
 
       final isRemote = isRemoteUri(_currentTrack!.filePath);
       if (!isRemote) {
+        if (!await PermissionService.hasStorageAccess()) {
+          DebugLogger.log(
+            'AudioPlayerService: Sin permiso de almacenamiento; omitiendo hidratación automática.',
+          );
+          _currentTrack = null;
+          return;
+        }
         try {
           final file = File(_currentTrack!.filePath);
-          if (!file.existsSync()) return;
+          if (!file.existsSync()) {
+            _currentTrack = null;
+            return;
+          }
+          final raf = file.openSync(mode: FileMode.read);
+          raf.closeSync();
         } catch (_) {
+          _currentTrack = null;
           return;
         }
       }
 
       _hydrating = true;
+      _isHydratedSession = true;
       await _player.open(
         Media(formatMediaUri(_currentTrack!.filePath)),
         play: false,
@@ -1422,6 +1467,8 @@ class AudioPlayerService {
       _notifyState();
     } catch (_) {
       _hydrating = false;
+      _isHydratedSession = false;
+      _currentTrack = null;
     }
   }
 

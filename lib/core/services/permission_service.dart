@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import '../utils/debug_logger.dart';
@@ -11,6 +12,8 @@ class PermissionService {
       MethodChannel('com.heyzell.orpheus/app_control');
 
   static int? _cachedSdkVersion;
+  static Future<bool>? _inFlightNotificationRequest;
+  static final List<VoidCallback> _pendingNotificationCallbacks = [];
 
   /// Returns the exact Android SDK version (e.g. 33 for Android 13, 30 for Android 11).
   static Future<int> getAndroidSdkVersion() async {
@@ -166,25 +169,64 @@ class PermissionService {
   }
 
   /// Requests notification permissions for Android 13+ (SDK 33+).
+  ///
+  /// Concurrent calls are coalesced onto a single in-flight request so
+  /// `permission_handler` never throws "A request for permissions is already
+  /// running".
   static Future<bool> requestNotificationPermission({
     VoidCallback? onGranted,
+    @visibleForTesting Future<bool> Function()? requestOverride,
   }) async {
-    if (!Platform.isAndroid) return true;
+    if (!Platform.isAndroid && requestOverride == null) return true;
 
-    final sdkVersion = await getAndroidSdkVersion();
-    if (sdkVersion < 33) return true;
-
-    final status = await Permission.notification.status;
-    if (status.isGranted) return true;
-
-    DebugLogger.log('Lanzando diálogo nativo Permission.notification.request()...');
-    final result = await Permission.notification.request();
-    DebugLogger.log(
-        'Resultado de solicitud POST_NOTIFICATIONS: $result (isGranted: ${result.isGranted})');
-
-    if (result.isGranted && onGranted != null) {
-      onGranted();
+    if (onGranted != null) {
+      _pendingNotificationCallbacks.add(onGranted);
     }
-    return result.isGranted;
+
+    if (_inFlightNotificationRequest != null) {
+      return await _inFlightNotificationRequest!;
+    }
+
+    final future = requestOverride != null
+        ? requestOverride()
+        : _performNotificationPermissionRequest();
+    _inFlightNotificationRequest = future;
+
+    try {
+      final granted = await future;
+      if (granted && _pendingNotificationCallbacks.isNotEmpty) {
+        final callbacks = List<VoidCallback>.from(_pendingNotificationCallbacks);
+        _pendingNotificationCallbacks.clear();
+        for (final cb in callbacks) {
+          cb();
+        }
+      } else {
+        _pendingNotificationCallbacks.clear();
+      }
+      return granted;
+    } finally {
+      if (identical(_inFlightNotificationRequest, future)) {
+        _inFlightNotificationRequest = null;
+      }
+    }
+  }
+
+  static Future<bool> _performNotificationPermissionRequest() async {
+    try {
+      final sdkVersion = await getAndroidSdkVersion();
+      if (sdkVersion < 33) return true;
+
+      final status = await Permission.notification.status;
+      if (status.isGranted) return true;
+
+      DebugLogger.log('Lanzando diálogo nativo Permission.notification.request()...');
+      final result = await Permission.notification.request();
+      DebugLogger.log(
+          'Resultado de solicitud POST_NOTIFICATIONS: $result (isGranted: ${result.isGranted})');
+      return result.isGranted;
+    } catch (e) {
+      DebugLogger.log('PermissionService: Error solicitando POST_NOTIFICATIONS: $e');
+      return false;
+    }
   }
 }
