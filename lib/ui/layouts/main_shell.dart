@@ -169,6 +169,9 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
       }
       if (state == AppLifecycleState.paused) {
         OrpheusBeaconService.instance.pause();
+        if (PlatformCapabilities.canActAsRemoteController) {
+          RemoteControlCoordinator.instance.sessionManager.onAppPaused();
+        }
       }
     } else if (state == AppLifecycleState.resumed) {
       // P2: Reset position throttle so the first event after resume is emitted
@@ -185,7 +188,7 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
           RemoteControlCoordinator.instance.state !=
               RemoteSessionState.disconnected) {
         unawaited(
-          RemoteControlCoordinator.instance.sessionManager.refreshSnapshot(),
+          RemoteControlCoordinator.instance.sessionManager.onAppResumed(),
         );
         if (mounted) {
           setState(() {});
@@ -536,6 +539,9 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
       }
       if (state == AppLifecycleState.paused) {
         OrpheusBeaconService.instance.pause();
+        if (PlatformCapabilities.canActAsRemoteController) {
+          RemoteControlCoordinator.instance.sessionManager.onAppPaused();
+        }
       }
     } else if (state == AppLifecycleState.resumed) {
       // P2: Reset position throttle so the first event after resume is emitted
@@ -552,7 +558,7 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
           RemoteControlCoordinator.instance.state !=
               RemoteSessionState.disconnected) {
         unawaited(
-          RemoteControlCoordinator.instance.sessionManager.refreshSnapshot(),
+          RemoteControlCoordinator.instance.sessionManager.onAppResumed(),
         );
         if (mounted) {
           setState(() {});

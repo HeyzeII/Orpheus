@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../utils/platform_capabilities.dart';
 import 'ephemeral_remote_art_store.dart';
+import 'local_sync_client.dart';
 import 'orpheus_beacon_service.dart';
 import 'remote_control_models.dart';
 
@@ -96,6 +97,7 @@ class RemoteControlSessionManager {
   Timer? _pairPollTimer;
   bool _isPollingSnapshot = false;
   bool _isReconnectingTick = false;
+  bool _isBackgroundSuspended = false;
   bool _disposed = false;
 
   RemoteControlSessionManager({
@@ -119,6 +121,12 @@ class RemoteControlSessionManager {
   DiscoveredNode? get activeHost => activeHostNotifier.value;
   String? get sessionToken => _sessionToken;
   bool get isConnected => state == RemoteSessionState.connected;
+  bool get isBackgroundSuspended => _isBackgroundSuspended;
+
+  bool _isUnauthorizedError(Object error) {
+    return error is LocalSyncClientException &&
+        (error.statusCode == 401 || error.statusCode == 403);
+  }
 
   /// Initiates a pairing and remote-control session with [host].
   ///
@@ -230,7 +238,7 @@ class RemoteControlSessionManager {
   /// If fetching fails while `connected`, enters `reconnecting` with the
   /// configured grace window instead of disconnecting immediately.
   Future<void> refreshSnapshot() async {
-    if (_disposed || _isPollingSnapshot) return;
+    if (_disposed || _isPollingSnapshot || _isBackgroundSuspended) return;
     if (state != RemoteSessionState.connected) return;
     final host = activeHostNotifier.value;
     final token = _sessionToken;
@@ -240,11 +248,19 @@ class RemoteControlSessionManager {
     _isPollingSnapshot = true;
     try {
       final snap = await fetcher(host, token);
-      if (_disposed || state != RemoteSessionState.connected) return;
+      if (_disposed || _isBackgroundSuspended || state != RemoteSessionState.connected) {
+        return;
+      }
       snapshotNotifier.value = snap;
       await _syncEphemeralArt(host, token, snap.currentTrack);
-    } catch (_) {
-      if (!_disposed && state == RemoteSessionState.connected) {
+    } catch (e) {
+      if (!_disposed && _isUnauthorizedError(e)) {
+        await disconnect();
+        return;
+      }
+      if (!_disposed &&
+          !_isBackgroundSuspended &&
+          state == RemoteSessionState.connected) {
         _enterReconnecting();
       }
     } finally {
@@ -267,16 +283,66 @@ class RemoteControlSessionManager {
 
     try {
       await sender(host, token, command);
-    } catch (_) {
-      if (!_disposed && state == RemoteSessionState.connected) {
+    } catch (e) {
+      if (!_disposed && _isUnauthorizedError(e)) {
+        await disconnect();
+        rethrow;
+      }
+      if (!_disposed &&
+          !_isBackgroundSuspended &&
+          state == RemoteSessionState.connected) {
         _enterReconnecting();
       }
       rethrow;
     }
   }
 
+  /// Suspends active snapshot polling and reconnect timers while the app is
+  /// backgrounded or the screen is turned off, preserving [sessionToken] and
+  /// [activeHost] so the session can be recovered on resume.
+  void onAppPaused() {
+    if (_disposed) return;
+    if (state != RemoteSessionState.connected &&
+        state != RemoteSessionState.reconnecting) {
+      return;
+    }
+    _isBackgroundSuspended = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectDeadline = null;
+  }
+
+  /// Resumes a backgrounded remote session with a fresh [graceWindow] and
+  /// triggers an immediate sync attempt so transient Wi-Fi wakeups recover
+  /// seamlessly without requiring re-pairing.
+  Future<void> onAppResumed() async {
+    if (_disposed) return;
+    _isBackgroundSuspended = false;
+    if (_sessionToken == null || activeHostNotifier.value == null) return;
+    if (state != RemoteSessionState.connected &&
+        state != RemoteSessionState.reconnecting) {
+      return;
+    }
+
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _reconnectTimer?.cancel();
+    _reconnectDeadline = _now().add(graceWindow);
+    stateNotifier.value = RemoteSessionState.reconnecting;
+    _reconnectTimer = Timer.periodic(reconnectInterval, (_) {
+      unawaited(attemptReconnectTick());
+    });
+    await attemptReconnectTick();
+  }
+
   void _enterReconnecting() {
-    if (_disposed || state == RemoteSessionState.reconnecting) return;
+    if (_disposed ||
+        _isBackgroundSuspended ||
+        state == RemoteSessionState.reconnecting) {
+      return;
+    }
     _pollTimer?.cancel();
     _pollTimer = null;
     _reconnectDeadline = _now().add(graceWindow);
@@ -294,7 +360,7 @@ class RemoteControlSessionManager {
   /// internal `reconnectInterval` timer.
   @visibleForTesting
   Future<void> attemptReconnectTick() async {
-    if (_disposed || _isReconnectingTick) return;
+    if (_disposed || _isReconnectingTick || _isBackgroundSuspended) return;
     if (state != RemoteSessionState.reconnecting) return;
 
     final host = activeHostNotifier.value;
@@ -315,7 +381,11 @@ class RemoteControlSessionManager {
     _isReconnectingTick = true;
     try {
       final snap = await fetcher(host, token);
-      if (_disposed || state != RemoteSessionState.reconnecting) return;
+      if (_disposed ||
+          _isBackgroundSuspended ||
+          state != RemoteSessionState.reconnecting) {
+        return;
+      }
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
       _reconnectDeadline = null;
@@ -323,8 +393,13 @@ class RemoteControlSessionManager {
       snapshotNotifier.value = snap;
       await _syncEphemeralArt(host, token, snap.currentTrack);
       _startSnapshotPolling();
-    } catch (_) {
+    } catch (e) {
+      if (!_disposed && _isUnauthorizedError(e)) {
+        await disconnect();
+        return;
+      }
       if (!_disposed &&
+          !_isBackgroundSuspended &&
           state == RemoteSessionState.reconnecting &&
           !_now().isBefore(deadline)) {
         await disconnect();
@@ -399,6 +474,7 @@ class RemoteControlSessionManager {
     _pendingRequestId = null;
     _reconnectDeadline = null;
     _lastFetchedArtKey = null;
+    _isBackgroundSuspended = false;
 
     snapshotNotifier.value = null;
     activeHostNotifier.value = null;
