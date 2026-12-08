@@ -623,6 +623,60 @@ class LocalSyncClient {
     }
   }
 
+  /// Fetches the desktop host's playlists on demand for an active remote session.
+  Future<List<RemotePlaylistSummary>> fetchRemotePlaylists(
+    DiscoveredNode host,
+    String sessionToken,
+  ) async {
+    final uri =
+        Uri.parse('${normalizeBaseUrl(host.baseUrl)}/api/v1/remote/playlists');
+    try {
+      final response = await _client
+          .get(
+            uri,
+            headers: {LocalSyncServer.kSessionTokenHeader: sessionToken},
+          )
+          .timeout(timeout);
+
+      if (response.statusCode != 200) {
+        throw LocalSyncClientException(
+          'Failed to fetch remote playlists with HTTP status ${response.statusCode}',
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map<String, dynamic> || decoded['playlists'] is! List) {
+        throw LocalSyncClientException('Malformed remote playlists response');
+      }
+
+      final rawList = decoded['playlists'] as List;
+      final result = <RemotePlaylistSummary>[];
+      for (final item in rawList) {
+        if (item is Map<String, dynamic>) {
+          result.add(RemotePlaylistSummary.fromJson(item));
+        } else if (item is Map) {
+          result.add(
+            RemotePlaylistSummary.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+      return result;
+    } on LocalSyncClientException {
+      rethrow;
+    } on TimeoutException catch (e) {
+      throw LocalSyncClientException(
+        'Remote playlists fetch timed out after ${timeout.inSeconds}s',
+        cause: e,
+      );
+    } catch (e) {
+      throw LocalSyncClientException(
+        'Remote playlists fetch error: $e',
+        cause: e,
+      );
+    }
+  }
+
   /// Sends a [RemoteCommand] to [host] and returns the updated [RemotePlaybackSnapshot].
   Future<RemotePlaybackSnapshot> sendRemoteCommand(
     DiscoveredNode host,

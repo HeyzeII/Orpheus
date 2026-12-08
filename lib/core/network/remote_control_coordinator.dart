@@ -19,6 +19,7 @@ class RemoteControlCoordinator {
       sendCommand: _sendCommand,
       fetchArt: _fetchArt,
       notifyDisconnect: _notifyDisconnect,
+      fetchPlaylists: _fetchPlaylists,
     );
   }
 
@@ -76,6 +77,18 @@ class RemoteControlCoordinator {
 
   Future<void> _notifyDisconnect(DiscoveredNode host, String sessionToken) {
     return _client.disconnectRemoteSession(host, sessionToken);
+  }
+
+  Future<List<RemotePlaylistSummary>> _fetchPlaylists(
+    DiscoveredNode host,
+    String sessionToken,
+  ) {
+    return _client.fetchRemotePlaylists(host, sessionToken);
+  }
+
+  /// Fetches the connected desktop host's playlists on demand.
+  Future<List<RemotePlaylistSummary>> fetchPlaylists() {
+    return sessionManager.fetchRemotePlaylists();
   }
 
   /// Initiates pairing and remote control against an eligible desktop [host].

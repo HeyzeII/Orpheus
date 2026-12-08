@@ -296,6 +296,7 @@ class LocalSyncServer {
     app.post('/api/v1/remote/pair/request', _handleRemotePairRequest);
     app.get('/api/v1/remote/pair/status', _handleRemotePairStatus);
     app.get('/api/v1/remote/state', _handleRemoteState);
+    app.get('/api/v1/remote/playlists', _handleRemotePlaylists);
     app.post('/api/v1/remote/command', _handleRemoteCommand);
     app.get('/api/v1/remote/art', _handleRemoteArt);
     app.post('/api/v1/remote/disconnect', _handleRemoteDisconnect);
@@ -856,6 +857,24 @@ class LocalSyncServer {
     final snapshot = _remoteHost.buildSnapshot();
     return Response.ok(
       jsonEncode(snapshot.toJson()),
+      headers: {'Content-Type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  Future<Response> _handleRemotePlaylists(Request request) async {
+    final forbidden = _guardDesktopHost();
+    if (forbidden != null) return forbidden;
+
+    final token = _extractSessionToken(request);
+    if (!_remoteHost.validateSessionToken(token)) {
+      return _unauthorizedResponse();
+    }
+
+    final playlists = await _remoteHost.getRemotePlaylists();
+    return Response.ok(
+      jsonEncode({
+        'playlists': playlists.map((p) => p.toJson()).toList(),
+      }),
       headers: {'Content-Type': 'application/json; charset=utf-8'},
     );
   }

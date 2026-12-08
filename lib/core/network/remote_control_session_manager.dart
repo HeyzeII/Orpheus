@@ -54,6 +54,10 @@ typedef RemoteDisconnectNotifier = Future<void> Function(
   DiscoveredNode host,
   String sessionToken,
 );
+typedef RemotePlaylistsFetcher = Future<List<RemotePlaylistSummary>> Function(
+  DiscoveredNode host,
+  String sessionToken,
+);
 
 /// State machine managing a mobile controller's LAN remote-control session.
 ///
@@ -79,6 +83,7 @@ class RemoteControlSessionManager {
   final RemoteCommandSender? sendCommandCallback;
   final RemoteArtFetcher? fetchArt;
   final RemoteDisconnectNotifier? notifyDisconnect;
+  final RemotePlaylistsFetcher? fetchPlaylists;
 
   final ValueNotifier<RemoteSessionState> stateNotifier =
       ValueNotifier<RemoteSessionState>(RemoteSessionState.disconnected);
@@ -112,6 +117,7 @@ class RemoteControlSessionManager {
     RemoteCommandSender? sendCommand,
     this.fetchArt,
     this.notifyDisconnect,
+    this.fetchPlaylists,
   })  : artStore = artStore ?? EphemeralRemoteArtStore.instance,
         _now = nowProvider ?? DateTime.now,
         sendCommandCallback = sendCommand;
@@ -265,6 +271,28 @@ class RemoteControlSessionManager {
       }
     } finally {
       _isPollingSnapshot = false;
+    }
+  }
+
+  /// Fetches the connected host's playlists on demand.
+  Future<List<RemotePlaylistSummary>> fetchRemotePlaylists() async {
+    _ensureNotDisposed();
+    if (state != RemoteSessionState.connected) {
+      throw StateError('No hay una sesión remota conectada.');
+    }
+    final host = activeHostNotifier.value;
+    final token = _sessionToken;
+    final fetcher = fetchPlaylists;
+    if (host == null || token == null || fetcher == null) {
+      return const [];
+    }
+    try {
+      return await fetcher(host, token);
+    } catch (e) {
+      if (!_disposed && _isUnauthorizedError(e)) {
+        await disconnect();
+      }
+      rethrow;
     }
   }
 

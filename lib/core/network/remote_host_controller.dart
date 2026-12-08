@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import '../database/local_database.dart';
+import '../models/playlist.dart';
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import '../utils/platform_capabilities.dart';
@@ -19,6 +21,7 @@ abstract class RemotePlayerAdapter {
   double get volume;
   bool get shuffleEnabled;
   PlayerRepeatMode get repeatMode;
+  String get contextName;
   Track? get currentTrack;
   List<Track> get userQueue;
   List<Track> get contextQueue;
@@ -31,6 +34,11 @@ abstract class RemotePlayerAdapter {
   Future<void> setVolume(double volume);
   Future<void> playUserQueueItem(int index);
   Future<void> playContextQueueItem(int relativeIndex);
+  Future<void> loadPlaylist(
+    List<Track> tracks, {
+    int initialIndex = 0,
+    String? contextName,
+  });
 }
 
 class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
@@ -48,6 +56,8 @@ class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
   bool get shuffleEnabled => _service.shuffleEnabled;
   @override
   PlayerRepeatMode get repeatMode => _service.repeatMode;
+  @override
+  String get contextName => _service.contextName;
   @override
   Track? get currentTrack => _service.currentTrack;
   @override
@@ -72,6 +82,17 @@ class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
   @override
   Future<void> playContextQueueItem(int relativeIndex) =>
       _service.playContextQueueItem(relativeIndex);
+  @override
+  Future<void> loadPlaylist(
+    List<Track> tracks, {
+    int initialIndex = 0,
+    String? contextName,
+  }) =>
+      _service.loadPlaylist(
+        tracks,
+        initialIndex: initialIndex,
+        contextName: contextName,
+      );
 }
 
 /// Active paired mobile controller session on the desktop host.
@@ -118,6 +139,8 @@ class RemoteHostController {
   final DateTime Function() _now;
   final Future<({Uint8List bytes, String mimeType})?> Function(Track track)?
       coverArtReader;
+  final Future<List<({Playlist playlist, List<Track> tracks})>> Function()?
+      playlistsProvider;
 
   final ValueNotifier<RemotePairingRequest?> pendingRequestNotifier =
       ValueNotifier<RemotePairingRequest?>(null);
@@ -133,6 +156,7 @@ class RemoteHostController {
     this.requestExpiration = RemotePairingRequest.kDefaultExpiration,
     DateTime Function()? nowProvider,
     this.coverArtReader,
+    this.playlistsProvider,
   })  : _player = playerAdapter ?? _AudioPlayerServiceAdapter(),
         _now = nowProvider ?? DateTime.now;
 
@@ -323,6 +347,7 @@ class RemoteHostController {
       volume: _player.volume,
       shuffle: _player.shuffleEnabled,
       repeatMode: _player.repeatMode.name,
+      contextName: _player.contextName,
       currentTrack: track == null
           ? null
           : RemoteTrackInfo(
@@ -381,8 +406,65 @@ class RemoteHostController {
           }
         }
         break;
+      case RemoteCommandType.playPlaylist:
+        final targetId = command.playlistId?.trim() ?? '';
+        if (targetId.isEmpty) {
+          throw const FormatException('playlistId cannot be empty');
+        }
+        final all = await _loadPlaylistsWithTracks();
+        final match = all.where((e) => e.playlist.playlistId == targetId);
+        if (match.isEmpty) {
+          throw FormatException('Playlist not found: $targetId');
+        }
+        final entry = match.first;
+        if (entry.tracks.isNotEmpty) {
+          final rawIdx = command.index ?? 0;
+          final safeIdx = rawIdx.clamp(0, entry.tracks.length - 1);
+          await _player.loadPlaylist(
+            entry.tracks,
+            initialIndex: safeIdx,
+            contextName: entry.playlist.name,
+          );
+        }
+        break;
     }
     return buildSnapshot();
+  }
+
+  /// Returns lightweight playlist summaries + track metadata for authenticated
+  /// remote controllers.
+  Future<List<RemotePlaylistSummary>> getRemotePlaylists() async {
+    final entries = await _loadPlaylistsWithTracks();
+    return entries.map((entry) {
+      return RemotePlaylistSummary(
+        playlistId: entry.playlist.playlistId,
+        name: entry.playlist.name,
+        isDefault: entry.playlist.isDefault,
+        trackCount: entry.tracks.length,
+        tracks: entry.tracks.map(_toQueueItem).toList(),
+      );
+    }).toList();
+  }
+
+  Future<List<({Playlist playlist, List<Track> tracks})>>
+      _loadPlaylistsWithTracks() async {
+    if (playlistsProvider != null) {
+      return playlistsProvider!();
+    }
+    final playlists = await LocalDatabase.instance.getAllPlaylistsSortedByRecent();
+    final allTracks = await LocalDatabase.instance.getAllTracks();
+    final trackById = <int, Track>{
+      for (final t in allTracks) t.id: t,
+    };
+
+    return playlists.map((p) {
+      final resolved = <Track>[];
+      for (final id in p.trackIds) {
+        final track = trackById[id];
+        if (track != null) resolved.add(track);
+      }
+      return (playlist: p, tracks: resolved);
+    }).toList();
   }
 
   /// Reads the cover art bytes for the currently playing track directly into

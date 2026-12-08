@@ -55,6 +55,35 @@ class _RemoteControlViewState extends State<RemoteControlView> {
 
   double? _draggingSeekMs;
   double? _draggingVolume;
+  bool _showPlaylistsTab = false;
+  bool _loadingPlaylists = false;
+  String? _playlistsError;
+  List<RemotePlaylistSummary>? _playlists;
+  String? _expandedPlaylistId;
+
+  Future<void> _loadPlaylists({bool force = false}) async {
+    if (_loadingPlaylists) return;
+    if (!force && _playlists != null) return;
+
+    setState(() {
+      _loadingPlaylists = true;
+      _playlistsError = null;
+    });
+    try {
+      final list = await _manager.fetchRemotePlaylists();
+      if (!mounted) return;
+      setState(() {
+        _playlists = list;
+        _loadingPlaylists = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _playlistsError = 'No se pudieron cargar las playlists.';
+        _loadingPlaylists = false;
+      });
+    }
+  }
 
   @override
   void initState() {
@@ -398,6 +427,30 @@ class _RemoteControlViewState extends State<RemoteControlView> {
                 color: AppTheme.textSecondary,
               ),
             ),
+            if (snapshot?.contextName != null) ...[
+              const SizedBox(height: 6),
+              Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: AppTheme.bgSurface,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: AppTheme.divider),
+                  ),
+                  child: Text(
+                    snapshot!.contextName!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontFamily: 'Inter',
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: AppTheme.accent,
+                    ),
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 18),
 
             // Seek bar
@@ -533,78 +586,322 @@ class _RemoteControlViewState extends State<RemoteControlView> {
             ),
             const SizedBox(height: 24),
 
-            // Upcoming queue
-            const Text(
-              'Cola próxima',
-              style: TextStyle(
-                fontFamily: 'Inter',
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
-                color: AppTheme.textPrimary,
-              ),
+            // Queue / Playlists selector
+            Row(
+              children: [
+                _SectionTabChip(
+                  label: 'Cola',
+                  selected: !_showPlaylistsTab,
+                  onTap: () => setState(() => _showPlaylistsTab = false),
+                ),
+                const SizedBox(width: 8),
+                _SectionTabChip(
+                  label: 'Playlists',
+                  selected: _showPlaylistsTab,
+                  onTap: () {
+                    setState(() => _showPlaylistsTab = true);
+                    unawaited(_loadPlaylists());
+                  },
+                ),
+                const Spacer(),
+                if (_showPlaylistsTab)
+                  IconButton(
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    tooltip: 'Actualizar playlists',
+                    color: AppTheme.textSecondary,
+                    onPressed: _loadingPlaylists
+                        ? null
+                        : () => unawaited(_loadPlaylists(force: true)),
+                  ),
+              ],
             ),
             const SizedBox(height: 8),
-            if (queue.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text(
-                  'No hay más pistas en la cola.',
-                  style: TextStyle(
-                    fontFamily: 'Inter',
-                    fontSize: 12.5,
-                    color: AppTheme.textHint,
-                  ),
-                ),
-              )
-            else
-              for (int i = 0; i < queue.length; i++)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
-                  leading: Text(
-                    '${i + 1}',
-                    style: const TextStyle(
-                      fontFamily: 'JetBrainsMono',
-                      fontSize: 12,
+            if (!_showPlaylistsTab) ...[
+              if (queue.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Text(
+                    'No hay más pistas en la cola.',
+                    style: TextStyle(
+                      fontFamily: 'Inter',
+                      fontSize: 12.5,
                       color: AppTheme.textHint,
                     ),
                   ),
-                  title: Text(
-                    queue[i].title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontFamily: 'Inter',
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: AppTheme.textPrimary,
+                )
+              else
+                for (int i = 0; i < queue.length; i++)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Text(
+                      '${i + 1}',
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 12,
+                        color: AppTheme.textHint,
+                      ),
                     ),
-                  ),
-                  subtitle: Text(
-                    queue[i].artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontFamily: 'Inter',
-                      fontSize: 12,
-                      color: AppTheme.textSecondary,
+                    title: Text(
+                      queue[i].title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: 'Inter',
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.textPrimary,
+                      ),
                     ),
-                  ),
-                  trailing: Text(
-                    _formatMs(queue[i].durationMs),
-                    style: const TextStyle(
-                      fontFamily: 'JetBrainsMono',
-                      fontSize: 11.5,
-                      color: AppTheme.textHint,
+                    subtitle: Text(
+                      queue[i].artist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: 'Inter',
+                        fontSize: 12,
+                        color: AppTheme.textSecondary,
+                      ),
                     ),
+                    trailing: Text(
+                      _formatMs(queue[i].durationMs),
+                      style: const TextStyle(
+                        fontFamily: 'JetBrainsMono',
+                        fontSize: 11.5,
+                        color: AppTheme.textHint,
+                      ),
+                    ),
+                    onTap: isReconnecting
+                        ? null
+                        : () => _send(RemoteCommand.skipToIndex(i)),
                   ),
-                  onTap: isReconnecting
-                      ? null
-                      : () => _send(RemoteCommand.skipToIndex(i)),
-                ),
+            ] else ...[
+              _buildPlaylistsSection(isReconnecting: isReconnecting),
+            ],
           ],
         );
       },
+    );
+  }
+
+  Widget _buildPlaylistsSection({required bool isReconnecting}) {
+    if (_loadingPlaylists) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 20),
+        child: Center(
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: AppTheme.accent,
+          ),
+        ),
+      );
+    }
+
+    if (_playlistsError != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                _playlistsError!,
+                style: const TextStyle(
+                  fontFamily: 'Inter',
+                  fontSize: 12.5,
+                  color: Colors.amber,
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: () => unawaited(_loadPlaylists(force: true)),
+              child: const Text('Reintentar'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final playlists = _playlists ?? const [];
+    if (playlists.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Text(
+          'No hay playlists disponibles en el escritorio.',
+          style: TextStyle(
+            fontFamily: 'Inter',
+            fontSize: 12.5,
+            color: AppTheme.textHint,
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        for (final pl in playlists) ...[
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            leading: Icon(
+              pl.isDefault
+                  ? Icons.favorite_rounded
+                  : Icons.queue_music_rounded,
+              color: _expandedPlaylistId == pl.playlistId
+                  ? AppTheme.accent
+                  : AppTheme.textSecondary,
+              size: 20,
+            ),
+            title: Text(
+              pl.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontFamily: 'Inter',
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.textPrimary,
+              ),
+            ),
+            subtitle: Text(
+              '${pl.trackCount} ${pl.trackCount == 1 ? 'pista' : 'pistas'}',
+              style: const TextStyle(
+                fontFamily: 'Inter',
+                fontSize: 12,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  tooltip: 'Reproducir playlist',
+                  color: AppTheme.accent,
+                  onPressed: isReconnecting || pl.trackCount == 0
+                      ? null
+                      : () => _send(RemoteCommand.playPlaylist(pl.playlistId)),
+                ),
+                if (pl.tracks.isNotEmpty)
+                  Icon(
+                    _expandedPlaylistId == pl.playlistId
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    color: AppTheme.textHint,
+                    size: 20,
+                  ),
+              ],
+            ),
+            onTap: pl.tracks.isEmpty
+                ? null
+                : () {
+                    setState(() {
+                      _expandedPlaylistId =
+                          _expandedPlaylistId == pl.playlistId
+                              ? null
+                              : pl.playlistId;
+                    });
+                  },
+          ),
+          if (_expandedPlaylistId == pl.playlistId)
+            Padding(
+              padding: const EdgeInsets.only(left: 20, bottom: 8),
+              child: Column(
+                children: [
+                  for (int idx = 0; idx < pl.tracks.length; idx++)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      leading: Text(
+                        '${idx + 1}',
+                        style: const TextStyle(
+                          fontFamily: 'JetBrainsMono',
+                          fontSize: 11.5,
+                          color: AppTheme.textHint,
+                        ),
+                      ),
+                      title: Text(
+                        pl.tracks[idx].title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                      subtitle: Text(
+                        pl.tracks[idx].artist,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 11.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                      trailing: Text(
+                        _formatMs(pl.tracks[idx].durationMs),
+                        style: const TextStyle(
+                          fontFamily: 'JetBrainsMono',
+                          fontSize: 11,
+                          color: AppTheme.textHint,
+                        ),
+                      ),
+                      onTap: isReconnecting
+                          ? null
+                          : () => _send(
+                                RemoteCommand.playPlaylist(
+                                  pl.playlistId,
+                                  index: idx,
+                                ),
+                              ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+}
+
+class _SectionTabChip extends StatelessWidget {
+  const _SectionTabChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? AppTheme.accent.withValues(alpha: 0.16)
+              : AppTheme.bgSurface,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected ? AppTheme.accent : AppTheme.divider,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontFamily: 'Inter',
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
+            color: selected ? AppTheme.accent : AppTheme.textSecondary,
+          ),
+        ),
+      ),
     );
   }
 }

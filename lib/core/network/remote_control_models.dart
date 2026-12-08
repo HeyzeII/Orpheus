@@ -148,6 +148,59 @@ class RemoteQueueItem {
   }
 }
 
+/// Lightweight playlist summary + track list for LAN remote control.
+class RemotePlaylistSummary {
+  final String playlistId;
+  final String name;
+  final bool isDefault;
+  final int trackCount;
+  final List<RemoteQueueItem> tracks;
+
+  RemotePlaylistSummary({
+    required this.playlistId,
+    required this.name,
+    this.isDefault = false,
+    int? trackCount,
+    List<RemoteQueueItem> tracks = const [],
+  })  : tracks = List.unmodifiable(tracks),
+        trackCount = trackCount != null
+            ? (trackCount < 0 ? 0 : trackCount)
+            : tracks.length;
+
+  Map<String, dynamic> toJson() => {
+        'playlistId': playlistId,
+        'name': name,
+        'isDefault': isDefault,
+        'trackCount': trackCount,
+        'tracks': tracks.map((t) => t.toJson()).toList(),
+      };
+
+  factory RemotePlaylistSummary.fromJson(Map<String, dynamic> json) {
+    final rawTracks = json['tracks'];
+    final List<RemoteQueueItem> parsedTracks = [];
+    if (rawTracks is List) {
+      for (final item in rawTracks) {
+        if (item is Map<String, dynamic>) {
+          parsedTracks.add(RemoteQueueItem.fromJson(item));
+        } else if (item is Map) {
+          parsedTracks.add(RemoteQueueItem.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+
+    return RemotePlaylistSummary(
+      playlistId: _readString(json['playlistId'] ?? json['id']),
+      name: _readString(json['name'], fallback: 'Playlist'),
+      isDefault: json['isDefault'] == true,
+      trackCount: _readNonNegInt(
+        json['trackCount'],
+        fallback: parsedTracks.length,
+      ),
+      tracks: parsedTracks,
+    );
+  }
+}
+
 /// Lightweight playback telemetry snapshot sent by the desktop host.
 class RemotePlaybackSnapshot {
   final bool isPlaying;
@@ -156,6 +209,7 @@ class RemotePlaybackSnapshot {
   final double volume;
   final bool shuffle;
   final String repeatMode;
+  final String? contextName;
   final RemoteTrackInfo? currentTrack;
   final List<RemoteQueueItem> upcomingQueue;
   final int updatedAtMs;
@@ -167,12 +221,17 @@ class RemotePlaybackSnapshot {
     double volume = 1.0,
     this.shuffle = false,
     this.repeatMode = 'off',
+    String? contextName,
     this.currentTrack,
     List<RemoteQueueItem> upcomingQueue = const [],
     int? updatedAtMs,
   })  : positionMs = positionMs < 0 ? 0 : positionMs,
         durationMs = durationMs < 0 ? 0 : durationMs,
         volume = volume.isNaN ? 1.0 : volume.clamp(0.0, 1.0),
+        contextName =
+            (contextName != null && contextName.trim().isNotEmpty)
+                ? contextName.trim()
+                : null,
         upcomingQueue = List.unmodifiable(upcomingQueue),
         updatedAtMs = updatedAtMs ?? DateTime.now().toUtc().millisecondsSinceEpoch;
 
@@ -183,6 +242,7 @@ class RemotePlaybackSnapshot {
         'volume': volume,
         'shuffle': shuffle,
         'repeatMode': repeatMode,
+        if (contextName != null) 'contextName': contextName,
         'currentTrack': currentTrack?.toJson(),
         'upcomingQueue': upcomingQueue.map((item) => item.toJson()).toList(),
         'updatedAtMs': updatedAtMs,
@@ -211,6 +271,8 @@ class RemotePlaybackSnapshot {
 
     final rawVolume = (json['volume'] as num?)?.toDouble() ?? 1.0;
 
+    final rawContextName = json['contextName']?.toString().trim();
+
     return RemotePlaybackSnapshot(
       isPlaying: json['isPlaying'] == true,
       positionMs: _readNonNegInt(json['positionMs']),
@@ -218,6 +280,10 @@ class RemotePlaybackSnapshot {
       volume: rawVolume,
       shuffle: json['shuffle'] == true,
       repeatMode: _readString(json['repeatMode'], fallback: 'off'),
+      contextName:
+          (rawContextName != null && rawContextName.isNotEmpty)
+              ? rawContextName
+              : null,
       currentTrack: track,
       upcomingQueue: queue,
       updatedAtMs: _readNonNegInt(
@@ -238,6 +304,7 @@ enum RemoteCommandType {
   seek,
   setVolume,
   skipToIndex,
+  playPlaylist,
 }
 
 /// Typed remote-control command with range-validated payload parameters.
@@ -246,12 +313,14 @@ class RemoteCommand {
   final int? positionMs;
   final double? volume;
   final int? index;
+  final String? playlistId;
 
   const RemoteCommand._({
     required this.type,
     this.positionMs,
     this.volume,
     this.index,
+    this.playlistId,
   });
 
   const RemoteCommand.play() : this._(type: RemoteCommandType.play);
@@ -283,11 +352,24 @@ class RemoteCommand {
     );
   }
 
+  factory RemoteCommand.playPlaylist(String playlistId, {int? index}) {
+    final cleanId = playlistId.trim();
+    if (cleanId.isEmpty) {
+      throw const FormatException('playlistId cannot be empty');
+    }
+    return RemoteCommand._(
+      type: RemoteCommandType.playPlaylist,
+      playlistId: cleanId,
+      index: index == null ? null : (index < 0 ? 0 : index),
+    );
+  }
+
   Map<String, dynamic> toJson() => {
         'type': type.name,
         if (positionMs != null) 'positionMs': positionMs,
         if (volume != null) 'volume': volume,
         if (index != null) 'index': index,
+        if (playlistId != null) 'playlistId': playlistId,
       };
 
   factory RemoteCommand.fromJson(Map<String, dynamic> json) {
@@ -315,6 +397,16 @@ class RemoteCommand {
         return RemoteCommand.setVolume(vol);
       case RemoteCommandType.skipToIndex:
         return RemoteCommand.skipToIndex(_readNonNegInt(json['index']));
+      case RemoteCommandType.playPlaylist:
+        final rawId = _readString(json['playlistId']);
+        if (rawId.trim().isEmpty) {
+          throw const FormatException('playPlaylist requires a non-empty playlistId');
+        }
+        final rawIdx = json['index'];
+        final int? idx = rawIdx is num
+            ? (rawIdx.toInt() < 0 ? 0 : rawIdx.toInt())
+            : null;
+        return RemoteCommand.playPlaylist(rawId, index: idx);
     }
   }
 }

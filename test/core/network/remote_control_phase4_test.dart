@@ -28,6 +28,8 @@ class _LifecyclePlayerAdapter implements RemotePlayerAdapter {
   @override
   PlayerRepeatMode repeatMode = PlayerRepeatMode.off;
   @override
+  String contextName = 'Biblioteca';
+  @override
   Track? currentTrack;
   @override
   List<Track> userQueue = [];
@@ -43,6 +45,19 @@ class _LifecyclePlayerAdapter implements RemotePlayerAdapter {
 
   @override
   Future<void> play() async => isPlaying = true;
+
+  @override
+  Future<void> loadPlaylist(
+    List<Track> tracks, {
+    int initialIndex = 0,
+    String? contextName,
+  }) async {
+    if (contextName != null) this.contextName = contextName;
+    contextQueue = List<Track>.from(tracks);
+    if (tracks.isNotEmpty) {
+      currentTrack = tracks[initialIndex.clamp(0, tracks.length - 1)];
+    }
+  }
 
   @override
   Future<void> pause() async => isPlaying = false;
