@@ -78,6 +78,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
 
   StreamSubscription<List<DiscoveredNode>>? _beaconSub;
   StreamSubscription<SyncDownloadTask>? _downloadSub;
+  StreamSubscription<String>? _downloadNoticeSub;
   StreamSubscription<void>? _dbSub;
 
   List<DiscoveredNode> _nodes = [];
@@ -122,6 +123,14 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
 
     _beaconSub = _beacon.onNodesChanged.listen(_onNodesChanged);
     _downloadSub = _downloadMgr.onTaskUpdated.listen((_) => _refreshLocalDownloadedIds());
+    _downloadNoticeSub = _downloadMgr.downloadNoticeStream.listen((msg) {
+      if (!mounted) return;
+      AppToast.showText(
+        context,
+        msg,
+        icon: Icons.hourglass_top_rounded,
+      );
+    });
     _dbSub = _db.watchTracks().listen((_) => _refreshLocalDownloadedIds());
     AppNavigationCoordinator.instance.pendingNexusNode.addListener(_onPendingNexusNode);
 
@@ -144,6 +153,7 @@ class _NexusViewState extends State<NexusView> with SingleTickerProviderStateMix
     _pulseCtrl.dispose();
     _beaconSub?.cancel();
     _downloadSub?.cancel();
+    _downloadNoticeSub?.cancel();
     _dbSub?.cancel();
     _searchCtrl.dispose();
     super.dispose();

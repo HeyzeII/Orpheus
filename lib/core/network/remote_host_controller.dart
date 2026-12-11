@@ -95,6 +95,21 @@ class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
       );
 }
 
+/// Thrown when a client exceeds pairing request rate/cooldown limits or tries
+/// to overwrite an active pending pairing request.
+class RemotePairingRateLimitException implements Exception {
+  final String message;
+  final int retryAfterSeconds;
+
+  const RemotePairingRateLimitException(
+    this.message, {
+    this.retryAfterSeconds = 5,
+  });
+
+  @override
+  String toString() => 'RemotePairingRateLimitException: $message';
+}
+
 /// Active paired mobile controller session on the desktop host.
 class RemoteActiveSession {
   final String sessionToken;
@@ -131,11 +146,17 @@ class _PairingOutcome {
 /// cover art bytes.
 class RemoteHostController {
   static const int kMaxUpcomingQueueItems = 50;
+  static const Duration kDefaultSessionInactivityTimeout = Duration(hours: 2);
+  static const Duration kDefaultPairRequestCooldown = Duration(seconds: 5);
+  static const Duration kDefaultRejectedPairCooldown = Duration(seconds: 20);
 
   static final RemoteHostController instance = RemoteHostController();
 
   final RemotePlayerAdapter _player;
   final Duration requestExpiration;
+  final Duration sessionInactivityTimeout;
+  final Duration pairRequestCooldown;
+  final Duration rejectedPairCooldown;
   final DateTime Function() _now;
   final Future<({Uint8List bytes, String mimeType})?> Function(Track track)?
       coverArtReader;
@@ -148,12 +169,18 @@ class RemoteHostController {
       ValueNotifier<RemoteActiveSession?>(null);
 
   final Map<String, _PairingOutcome> _pairingOutcomes = {};
+  final Map<String, String> _requestSourceKeys = {};
+  final Map<String, DateTime> _lastPairRequestBySource = {};
+  final Map<String, DateTime> _rejectedCooldownUntilBySource = {};
   Timer? _expirationTimer;
   bool _disposed = false;
 
   RemoteHostController({
     RemotePlayerAdapter? playerAdapter,
     this.requestExpiration = RemotePairingRequest.kDefaultExpiration,
+    this.sessionInactivityTimeout = kDefaultSessionInactivityTimeout,
+    this.pairRequestCooldown = kDefaultPairRequestCooldown,
+    this.rejectedPairCooldown = kDefaultRejectedPairCooldown,
     DateTime Function()? nowProvider,
     this.coverArtReader,
     this.playlistsProvider,
@@ -171,6 +198,7 @@ class RemoteHostController {
     required String controllerDeviceId,
     required String controllerDeviceName,
     required String controllerPlatform,
+    String? sourceIp,
   }) {
     if (!PlatformCapabilities.canActAsRemoteHost) {
       throw StateError(
@@ -178,21 +206,55 @@ class RemoteHostController {
       );
     }
 
-    // Expire any stale previous pending request before accepting the new one.
+    final nowUtc = _now().toUtc();
+    final cleanDeviceId = controllerDeviceId.trim().isNotEmpty
+        ? controllerDeviceId.trim()
+        : _generateHexToken(8);
+    final sourceKey = (sourceIp != null && sourceIp.trim().isNotEmpty)
+        ? sourceIp.trim()
+        : cleanDeviceId;
+
+    // Enforce rejection cooldown and per-source request rate limit.
+    final rejectedUntil = _rejectedCooldownUntilBySource[sourceKey];
+    if (rejectedUntil != null && nowUtc.isBefore(rejectedUntil)) {
+      final secs = rejectedUntil.difference(nowUtc).inSeconds.clamp(1, 300);
+      throw RemotePairingRateLimitException(
+        'Solicitud rechazada recientemente. Espera $secs s antes de reintentar.',
+        retryAfterSeconds: secs,
+      );
+    }
+    final lastReqAt = _lastPairRequestBySource[sourceKey];
+    if (lastReqAt != null &&
+        nowUtc.difference(lastReqAt) < pairRequestCooldown) {
+      final remaining =
+          (pairRequestCooldown - nowUtc.difference(lastReqAt)).inSeconds.clamp(1, 60);
+      throw RemotePairingRateLimitException(
+        'Demasiadas solicitudes de vinculación. Espera $remaining s.',
+        retryAfterSeconds: remaining,
+      );
+    }
+
+    // Do not overwrite an active non-expired pending pairing prompt.
     final prev = pendingRequestNotifier.value;
     if (prev != null) {
       final outcome = _pairingOutcomes[prev.requestId];
       if (outcome != null && outcome.state == RemoteSessionState.pendingApproval) {
+        if (!prev.isExpired(nowUtc)) {
+          final secs = prev.expiresAt.toUtc().difference(nowUtc).inSeconds.clamp(1, 30);
+          throw RemotePairingRateLimitException(
+            'Ya hay una solicitud de vinculación pendiente en este equipo.',
+            retryAfterSeconds: secs,
+          );
+        }
         outcome.state = RemoteSessionState.expired;
       }
     }
 
-    final nowUtc = _now().toUtc();
+    _lastPairRequestBySource[sourceKey] = nowUtc;
+
     final request = RemotePairingRequest(
       requestId: _generateHexToken(12),
-      controllerDeviceId: controllerDeviceId.trim().isNotEmpty
-          ? controllerDeviceId.trim()
-          : _generateHexToken(8),
+      controllerDeviceId: cleanDeviceId,
       controllerDeviceName: controllerDeviceName.trim().isNotEmpty
           ? controllerDeviceName.trim()
           : 'Dispositivo móvil',
@@ -205,6 +267,7 @@ class RemoteHostController {
       state: RemoteSessionState.pendingApproval,
       request: request,
     );
+    _requestSourceKeys[request.requestId] = sourceKey;
     pendingRequestNotifier.value = request;
 
     _expirationTimer?.cancel();
@@ -266,6 +329,11 @@ class RemoteHostController {
       outcome.state = RemoteSessionState.rejected;
       _expirationTimer?.cancel();
       _expirationTimer = null;
+      final sourceKey = _requestSourceKeys[requestId];
+      if (sourceKey != null) {
+        _rejectedCooldownUntilBySource[sourceKey] =
+            _now().toUtc().add(rejectedPairCooldown);
+      }
       if (pendingRequestNotifier.value?.requestId == requestId) {
         pendingRequestNotifier.value = null;
       }
@@ -294,16 +362,34 @@ class RemoteHostController {
     return (state: outcome.state, sessionToken: outcome.sessionToken);
   }
 
-  /// Validates [token] against the active session and updates activity time.
+  /// Validates [token] against the active session using constant-time
+  /// comparison, checks inactivity expiration, and refreshes activity time.
   bool validateSessionToken(String? token) {
     if (!PlatformCapabilities.canActAsRemoteHost) return false;
     final clean = token?.trim() ?? '';
     if (clean.isEmpty) return false;
     final session = activeSessionNotifier.value;
-    if (session == null || session.sessionToken != clean) return false;
+    if (session == null) return false;
 
-    session.lastActivityAt = _now().toUtc();
+    final nowUtc = _now().toUtc();
+    if (nowUtc.difference(session.lastActivityAt) > sessionInactivityTimeout) {
+      activeSessionNotifier.value = null;
+      return false;
+    }
+
+    if (!_constantTimeEquals(session.sessionToken, clean)) return false;
+
+    session.lastActivityAt = nowUtc;
     return true;
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
   }
 
   /// Disconnects the active session. If [token] is provided, only disconnects

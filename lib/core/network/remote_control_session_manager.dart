@@ -58,6 +58,7 @@ typedef RemotePlaylistsFetcher = Future<List<RemotePlaylistSummary>> Function(
   DiscoveredNode host,
   String sessionToken,
 );
+typedef RemoteHostResolver = DiscoveredNode? Function(String deviceId);
 
 /// State machine managing a mobile controller's LAN remote-control session.
 ///
@@ -84,6 +85,7 @@ class RemoteControlSessionManager {
   final RemoteArtFetcher? fetchArt;
   final RemoteDisconnectNotifier? notifyDisconnect;
   final RemotePlaylistsFetcher? fetchPlaylists;
+  final RemoteHostResolver? resolveHostById;
 
   final ValueNotifier<RemoteSessionState> stateNotifier =
       ValueNotifier<RemoteSessionState>(RemoteSessionState.disconnected);
@@ -118,6 +120,7 @@ class RemoteControlSessionManager {
     this.fetchArt,
     this.notifyDisconnect,
     this.fetchPlaylists,
+    this.resolveHostById,
   })  : artStore = artStore ?? EphemeralRemoteArtStore.instance,
         _now = nowProvider ?? DateTime.now,
         sendCommandCallback = sendCommand;
@@ -425,6 +428,16 @@ class RemoteControlSessionManager {
       if (!_disposed && _isUnauthorizedError(e)) {
         await disconnect();
         return;
+      }
+      // Only during reconnect failure, check if the beacon discovered a new IP
+      // for the same host deviceId without touching active/healthy sessions.
+      if (!_disposed && !_isBackgroundSuspended && resolveHostById != null) {
+        final updatedHost = resolveHostById!(host.deviceId);
+        if (updatedHost != null &&
+            (updatedHost.address.address != host.address.address ||
+                updatedHost.port != host.port)) {
+          activeHostNotifier.value = updatedHost;
+        }
       }
       if (!_disposed &&
           !_isBackgroundSuspended &&

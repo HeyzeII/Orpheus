@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
@@ -14,9 +15,14 @@ import '../models/playlist.dart';
 import '../models/track.dart';
 import '../utils/debug_logger.dart';
 import '../utils/platform_capabilities.dart';
+import 'download_concurrency_controller.dart';
 import 'orpheus_beacon_service.dart';
 import 'remote_control_models.dart';
 import 'remote_host_controller.dart';
+
+class _PayloadTooLargeException implements Exception {
+  const _PayloadTooLargeException();
+}
 
 /// Lightweight embedded HTTP server providing local network synchronization
 /// and real-time audio streaming for Orpheus.
@@ -33,12 +39,15 @@ class LocalSyncServer {
   final Future<Track?> Function(String trackId)? trackByIdProvider;
   final Future<List<Playlist>> Function()? playlistsProvider;
   final RemoteHostController? remoteHostController;
+  final DownloadConcurrencyController? downloadConcurrencyController;
   final String? _customDeviceName;
   final String? _customDeviceId;
 
   /// Default port for the Orpheus sync server.
   static const int kDefaultPort = 50505;
   static const String kSessionTokenHeader = 'X-Orpheus-Session-Token';
+  static const String kDeviceIdHeader = 'X-Orpheus-Device-Id';
+  static const int kMaxRemoteBodyBytes = 16 * 1024;
 
   /// Chunk size for RandomAccessFile streaming (64 KB).
   static const int kStreamingChunkSize = 64 * 1024;
@@ -55,6 +64,7 @@ class LocalSyncServer {
     this.trackByIdProvider,
     this.playlistsProvider,
     this.remoteHostController,
+    this.downloadConcurrencyController,
     String? deviceName,
     String? deviceId,
   })  : _customDeviceName = deviceName,
@@ -62,6 +72,12 @@ class LocalSyncServer {
 
   RemoteHostController get _remoteHost =>
       remoteHostController ?? RemoteHostController.instance;
+
+  final DownloadConcurrencyController _defaultDownloadController =
+      DownloadConcurrencyController();
+
+  DownloadConcurrencyController get downloadController =>
+      downloadConcurrencyController ?? _defaultDownloadController;
 
   /// Global singleton instance.
   static final LocalSyncServer instance = LocalSyncServer();
@@ -586,30 +602,132 @@ class LocalSyncServer {
     }
 
     final length = await file.length();
-    final checksum = await _calculateFileSha256(file, trackId);
-    final rawFileName = p.basename(track.filePath);
-    final mimeType = _mimeTypeForAudio(track.filePath, track.fileType);
+    final clientIp = _extractClientIp(request);
+    final clientDeviceId = request.headers[kDeviceIdHeader]?.trim();
+    final clientKey = (clientDeviceId != null && clientDeviceId.isNotEmpty)
+        ? clientDeviceId
+        : clientIp;
 
-    // RFC 6266 / RFC 5987: Avoid FormatException in dart:io when track filenames contain
-    // non-ASCII characters (tildes, eñes, NFD decomposed Unicode from macOS, etc.).
-    final asciiFallback = rawFileName.replaceAll(RegExp(r'[^\x20-\x7E]'), '_');
-    final rfc5987Encoded = Uri.encodeComponent(rawFileName);
+    final acquire = await downloadController.acquire(
+      clientId: clientKey,
+      clientAddress: clientIp,
+      trackTitle: track.displayTitle,
+    );
 
-    final headers = <String, String>{
-      'Content-Type': mimeType,
-      'Content-Length': length.toString(),
-      'Content-Disposition':
-          'attachment; filename="$asciiFallback"; filename*=UTF-8\'\'$rfc5987Encoded',
-      'Cache-Control': 'no-cache',
-    };
-    if (checksum.isNotEmpty) {
-      headers['X-Orpheus-SHA256'] = checksum;
+    if (!acquire.isGranted) {
+      switch (acquire.status) {
+        case DownloadAcquireStatus.clientAlreadyDownloading:
+        case DownloadAcquireStatus.globalLimitReached:
+          return Response(
+            429,
+            body: jsonEncode({
+              'error': 'download_limit_reached',
+              'message':
+                  'Ya hay muchos dispositivos descargando. Por favor espera un momento.',
+            }),
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Retry-After': '5',
+            },
+          );
+        case DownloadAcquireStatus.rejected:
+          return Response.forbidden(
+            jsonEncode({
+              'error': 'download_rejected',
+              'message': 'Descarga rechazada por el dispositivo anfitrión.',
+            }),
+            headers: {'Content-Type': 'application/json; charset=utf-8'},
+          );
+        case DownloadAcquireStatus.timedOut:
+          return Response(
+            408,
+            body: jsonEncode({
+              'error': 'download_approval_timeout',
+              'message': 'Tiempo de espera de confirmación agotado.',
+            }),
+            headers: {'Content-Type': 'application/json; charset=utf-8'},
+          );
+        case DownloadAcquireStatus.granted:
+          break;
+      }
     }
 
-    return Response.ok(
-      file.openRead(),
-      headers: headers,
+    try {
+      final checksum = await _calculateFileSha256(file, trackId);
+      final rawFileName = p.basename(track.filePath);
+      final mimeType = _mimeTypeForAudio(track.filePath, track.fileType);
+
+      // RFC 6266 / RFC 5987: Avoid FormatException in dart:io when track filenames contain
+      // non-ASCII characters (tildes, eñes, NFD decomposed Unicode from macOS, etc.).
+      final asciiFallback = rawFileName.replaceAll(RegExp(r'[^\x20-\x7E]'), '_');
+      final rfc5987Encoded = Uri.encodeComponent(rawFileName);
+
+      final headers = <String, String>{
+        'Content-Type': mimeType,
+        'Content-Length': length.toString(),
+        'Content-Disposition':
+            'attachment; filename="$asciiFallback"; filename*=UTF-8\'\'$rfc5987Encoded',
+        'Cache-Control': 'no-cache',
+      };
+      if (checksum.isNotEmpty) {
+        headers['X-Orpheus-SHA256'] = checksum;
+      }
+
+      final leaseId = acquire.leaseId;
+      final wrappedStream = _wrapStreamWithRelease(
+        file.openRead(),
+        () => downloadController.release(leaseId),
+      );
+
+      return Response.ok(
+        wrappedStream,
+        headers: headers,
+      );
+    } catch (e) {
+      downloadController.release(acquire.leaseId);
+      rethrow;
+    }
+  }
+
+  Stream<List<int>> _wrapStreamWithRelease(
+    Stream<List<int>> source,
+    VoidCallback onRelease,
+  ) {
+    var released = false;
+    void releaseOnce() {
+      if (!released) {
+        released = true;
+        onRelease();
+      }
+    }
+
+    late final StreamController<List<int>> controller;
+    StreamSubscription<List<int>>? sub;
+
+    controller = StreamController<List<int>>(
+      onListen: () {
+        sub = source.listen(
+          controller.add,
+          onError: (Object err, StackTrace st) {
+            releaseOnce();
+            controller.addError(err, st);
+          },
+          onDone: () {
+            releaseOnce();
+            unawaited(controller.close());
+          },
+          cancelOnError: true,
+        );
+      },
+      onPause: () => sub?.pause(),
+      onResume: () => sub?.resume(),
+      onCancel: () async {
+        releaseOnce();
+        await sub?.cancel();
+      },
     );
+
+    return controller.stream;
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
@@ -744,16 +862,53 @@ class LocalSyncServer {
     return null;
   }
 
+  String _extractClientIp(Request request) {
+    final conn = request.context['shelf.io.connection_info'];
+    if (conn is HttpConnectionInfo) {
+      return conn.remoteAddress.address;
+    }
+    return request.headers['x-forwarded-for']?.split(',').first.trim() ?? 'unknown';
+  }
+
+  Future<Map<String, dynamic>> _readLimitedJsonBody(
+    Request request, {
+    int maxBytes = kMaxRemoteBodyBytes,
+    bool allowEmpty = false,
+  }) async {
+    final contentLengthHeader = request.headers['content-length'];
+    if (contentLengthHeader != null) {
+      final declared = int.tryParse(contentLengthHeader.trim());
+      if (declared != null && declared > maxBytes) {
+        throw const _PayloadTooLargeException();
+      }
+    }
+
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in request.read()) {
+      if (builder.length + chunk.length > maxBytes) {
+        throw const _PayloadTooLargeException();
+      }
+      builder.add(chunk);
+    }
+
+    final raw = utf8.decode(builder.takeBytes());
+    if (raw.trim().isEmpty) {
+      if (allowEmpty) return const {};
+      throw const FormatException('Empty JSON body');
+    }
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Expected JSON object body');
+    }
+    return decoded;
+  }
+
   String? _extractSessionToken(Request request, [Map<String, dynamic>? body]) {
     for (final entry in request.headers.entries) {
       if (entry.key.toLowerCase() == kSessionTokenHeader.toLowerCase() &&
           entry.value.trim().isNotEmpty) {
         return entry.value.trim();
       }
-    }
-    final queryToken = request.url.queryParameters['sessionToken']?.trim();
-    if (queryToken != null && queryToken.isNotEmpty) {
-      return queryToken;
     }
     final bodyToken = body?['sessionToken']?.toString().trim();
     if (bodyToken != null && bodyToken.isNotEmpty) {
@@ -776,13 +931,13 @@ class LocalSyncServer {
 
     Map<String, dynamic> body = const {};
     try {
-      final raw = await request.readAsString();
-      if (raw.trim().isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map<String, dynamic>) {
-          body = decoded;
-        }
-      }
+      body = await _readLimitedJsonBody(request, allowEmpty: true);
+    } on _PayloadTooLargeException {
+      return Response(
+        413,
+        body: jsonEncode({'error': 'Payload too large'}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
     } catch (_) {
       return Response(
         400,
@@ -793,23 +948,39 @@ class LocalSyncServer {
 
     final controllerPlatform =
         (body['controllerPlatform'] ?? body['platform'] ?? '').toString();
-    final pairingReq = _remoteHost.submitPairingRequest(
-      controllerDeviceId:
-          (body['controllerDeviceId'] ?? body['deviceId'] ?? '').toString(),
-      controllerDeviceName:
-          (body['controllerDeviceName'] ?? body['deviceName'] ?? '')
-              .toString(),
-      controllerPlatform: controllerPlatform,
-    );
+    try {
+      final pairingReq = _remoteHost.submitPairingRequest(
+        controllerDeviceId:
+            (body['controllerDeviceId'] ?? body['deviceId'] ?? '').toString(),
+        controllerDeviceName:
+            (body['controllerDeviceName'] ?? body['deviceName'] ?? '')
+                .toString(),
+        controllerPlatform: controllerPlatform,
+        sourceIp: _extractClientIp(request),
+      );
 
-    return Response.ok(
-      jsonEncode({
-        'requestId': pairingReq.requestId,
-        'status': RemoteSessionState.pendingApproval.name,
-        'expiresAt': pairingReq.expiresAt.toUtc().toIso8601String(),
-      }),
-      headers: {'Content-Type': 'application/json; charset=utf-8'},
-    );
+      return Response.ok(
+        jsonEncode({
+          'requestId': pairingReq.requestId,
+          'status': RemoteSessionState.pendingApproval.name,
+          'expiresAt': pairingReq.expiresAt.toUtc().toIso8601String(),
+        }),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
+    } on RemotePairingRateLimitException catch (e) {
+      return Response(
+        429,
+        body: jsonEncode({
+          'error': 'pair_rate_limited',
+          'message': e.message,
+          'retryAfterSeconds': e.retryAfterSeconds,
+        }),
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': e.retryAfterSeconds.toString(),
+        },
+      );
+    }
   }
 
   Response _handleRemotePairStatus(Request request) {
@@ -885,16 +1056,13 @@ class LocalSyncServer {
 
     Map<String, dynamic> body;
     try {
-      final raw = await request.readAsString();
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) {
-        return Response(
-          400,
-          body: jsonEncode({'error': 'Expected JSON object body'}),
-          headers: {'Content-Type': 'application/json; charset=utf-8'},
-        );
-      }
-      body = decoded;
+      body = await _readLimitedJsonBody(request);
+    } on _PayloadTooLargeException {
+      return Response(
+        413,
+        body: jsonEncode({'error': 'Payload too large'}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
     } catch (_) {
       return Response(
         400,
@@ -903,7 +1071,7 @@ class LocalSyncServer {
       );
     }
 
-    final token = _extractSessionToken(request, body);
+    final token = _extractSessionToken(request);
     if (!_remoteHost.validateSessionToken(token)) {
       return _unauthorizedResponse();
     }
@@ -962,13 +1130,13 @@ class LocalSyncServer {
 
     Map<String, dynamic>? body;
     try {
-      final raw = await request.readAsString();
-      if (raw.trim().isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map<String, dynamic>) {
-          body = decoded;
-        }
-      }
+      body = await _readLimitedJsonBody(request, allowEmpty: true);
+    } on _PayloadTooLargeException {
+      return Response(
+        413,
+        body: jsonEncode({'error': 'Payload too large'}),
+        headers: {'Content-Type': 'application/json; charset=utf-8'},
+      );
     } catch (_) {}
 
     final token = _extractSessionToken(request, body);
@@ -979,21 +1147,32 @@ class LocalSyncServer {
     );
   }
 
-  /// CORS Middleware enabling web or hybrid peer clients to reach endpoints.
+  /// CORS Middleware enabling local sync clients while restricting remote
+  /// control endpoints from arbitrary browser origins.
   static Middleware _corsMiddleware() {
     return (Handler innerHandler) {
       return (Request request) async {
+        final isRemoteRoute = request.url.path.startsWith('api/v1/remote/');
         if (request.method == 'OPTIONS') {
+          if (isRemoteRoute) {
+            return Response.forbidden(
+              jsonEncode({'error': 'CORS preflight disabled for remote routes'}),
+              headers: {'Content-Type': 'application/json; charset=utf-8'},
+            );
+          }
           return Response.ok('', headers: {
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
             'Access-Control-Allow-Headers':
-                'Origin, Content-Type, Range, X-Orpheus-SHA256, X-Orpheus-Session-Token',
+                'Origin, Content-Type, Range, X-Orpheus-SHA256, X-Orpheus-Session-Token, X-Orpheus-Device-Id',
             'Access-Control-Expose-Headers':
                 'Content-Range, Accept-Ranges, Content-Length, X-Orpheus-SHA256',
           });
         }
         final response = await innerHandler(request);
+        if (isRemoteRoute) {
+          return response;
+        }
         return response.change(headers: {
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Expose-Headers':

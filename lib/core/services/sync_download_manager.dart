@@ -138,7 +138,7 @@ class SyncDownloadManager {
   SyncDownloadManager._internal({
     LocalDatabase? db,
     this.customDownloadDirectory,
-    this.maxConcurrentDownloads = 2,
+    this.maxConcurrentDownloads = 1,
     this.chunkTimeout = const Duration(seconds: 12),
   }) : _db = db ?? LocalDatabase.instance;
 
@@ -147,7 +147,7 @@ class SyncDownloadManager {
   factory SyncDownloadManager({
     LocalDatabase? db,
     Directory? customDownloadDirectory,
-    int maxConcurrentDownloads = 2,
+    int maxConcurrentDownloads = 1,
     Duration chunkTimeout = const Duration(seconds: 12),
   }) {
     if (db != null ||
@@ -196,6 +196,9 @@ class SyncDownloadManager {
       StreamController<SyncProgressSummary>.broadcast();
   Stream<SyncProgressSummary> get onSummaryUpdated =>
       _summaryUpdateController.stream;
+
+  final _downloadNoticeController = StreamController<String>.broadcast();
+  Stream<String> get downloadNoticeStream => _downloadNoticeController.stream;
 
   final summaryNotifier =
       ValueNotifier<SyncProgressSummary>(SyncProgressSummary.empty());
@@ -894,7 +897,16 @@ class SyncDownloadManager {
         if (e is TimeoutException) {
           task.error = e.message ?? 'Descarga interrumpida: tiempo de espera agotado';
         } else if (e is LocalSyncClientException) {
-          task.error = e.message;
+          if (e.statusCode == 429) {
+            const msg =
+                'Ya hay muchos dispositivos descargando. Por favor espera un momento.';
+            task.error = msg;
+            if (!_isDisposed) {
+              _downloadNoticeController.add(msg);
+            }
+          } else {
+            task.error = e.message;
+          }
         } else {
           task.error = e.toString();
         }

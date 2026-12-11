@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/network/download_concurrency_controller.dart';
 import '../../core/network/orpheus_beacon_service.dart';
 import '../../core/network/remote_control_models.dart';
 import '../theme/app_theme.dart';
@@ -166,6 +167,73 @@ class RemotePairingApprovalDialog extends StatelessWidget {
             ),
           ),
           child: const Text('Aceptar'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Dialog shown on the host device when a 2nd or 3rd peer requests to download
+/// concurrently while another device is already downloading.
+class DownloadApprovalDialog extends StatelessWidget {
+  const DownloadApprovalDialog({
+    super.key,
+    required this.request,
+    required this.onAccept,
+    required this.onReject,
+  });
+
+  final DownloadApprovalRequest request;
+  final VoidCallback onAccept;
+  final VoidCallback onReject;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: AppTheme.bgSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: AppTheme.divider),
+      ),
+      title: const Row(
+        children: [
+          Icon(Icons.downloading_rounded, color: AppTheme.accent, size: 22),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Solicitud de descarga',
+              style: TextStyle(
+                fontFamily: 'Inter',
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: AppTheme.textPrimary,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: Text(
+        'El dispositivo ${request.clientAddress} quiere descargar "${request.trackTitle}" '
+        'mientras ya hay ${request.activeDownloads} descarga(s) activa(s). ¿Permitir?',
+        style: const TextStyle(
+          fontFamily: 'Inter',
+          fontSize: 13.5,
+          color: AppTheme.textSecondary,
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: onReject,
+          style: TextButton.styleFrom(foregroundColor: AppTheme.textSecondary),
+          child: const Text('Rechazar'),
+        ),
+        ElevatedButton(
+          onPressed: onAccept,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppTheme.accent,
+            foregroundColor: AppTheme.bgDeep,
+          ),
+          child: const Text('Permitir'),
         ),
       ],
     );

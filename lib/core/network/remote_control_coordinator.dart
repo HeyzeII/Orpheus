@@ -20,6 +20,7 @@ class RemoteControlCoordinator {
       fetchArt: _fetchArt,
       notifyDisconnect: _notifyDisconnect,
       fetchPlaylists: _fetchPlaylists,
+      resolveHostById: _resolveHostById,
     );
   }
 
@@ -84,6 +85,13 @@ class RemoteControlCoordinator {
     String sessionToken,
   ) {
     return _client.fetchRemotePlaylists(host, sessionToken);
+  }
+
+  DiscoveredNode? _resolveHostById(String deviceId) {
+    for (final node in OrpheusBeaconService.instance.activeNodes) {
+      if (node.deviceId == deviceId) return node;
+    }
+    return null;
   }
 
   /// Fetches the connected desktop host's playlists on demand.

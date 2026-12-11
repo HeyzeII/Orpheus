@@ -402,10 +402,16 @@ class LocalSyncClient {
   Future<http.StreamedResponse> openDownloadStream(
     String trackId, {
     String? baseUrl,
-    Duration timeout = const Duration(seconds: 15),
+    String? deviceId,
+    Duration timeout = const Duration(seconds: 35),
   }) async {
     final downloadUrl = getDownloadUrl(trackId, baseUrl);
     final request = http.Request('GET', Uri.parse(downloadUrl));
+    final resolvedDeviceId =
+        (deviceId != null && deviceId.trim().isNotEmpty)
+            ? deviceId.trim()
+            : OrpheusBeaconService.instance.deviceId;
+    request.headers[LocalSyncServer.kDeviceIdHeader] = resolvedDeviceId;
     try {
       return await _client.send(request).timeout(timeout);
     } on TimeoutException catch (e) {

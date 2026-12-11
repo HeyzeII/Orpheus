@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/models/track.dart';
+import '../../core/network/local_sync_server.dart';
 import '../../core/network/orpheus_beacon_service.dart';
 import '../../core/network/remote_control_coordinator.dart';
 import '../../core/network/remote_control_models.dart';
@@ -56,6 +57,8 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
   StreamSubscription<String>? _playbackErrorSub;
   String? _shownPairingRequestId;
   bool _pairingDialogOpen = false;
+  String? _shownDownloadRequestId;
+  bool _downloadDialogOpen = false;
 
   void _toggleLyrics() => AppNavigationCoordinator.instance.toggleDesktopLyrics();
 
@@ -68,6 +71,8 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
     if (PlatformCapabilities.canActAsRemoteHost) {
       RemoteHostController.instance.pendingRequestNotifier.addListener(_onPendingPairingChanged);
     }
+    LocalSyncServer.instance.downloadController.pendingRequestNotifier
+        .addListener(_onPendingDownloadChanged);
     _playbackErrorSub = AudioPlayerService.instance.playbackErrorStream.listen((msg) {
       if (!mounted) return;
       AppToast.showText(
@@ -81,6 +86,8 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
   @override
   void dispose() {
     _playbackErrorSub?.cancel();
+    LocalSyncServer.instance.downloadController.pendingRequestNotifier
+        .removeListener(_onPendingDownloadChanged);
     if (PlatformCapabilities.canActAsRemoteHost) {
       RemoteHostController.instance.pendingRequestNotifier.removeListener(_onPendingPairingChanged);
     }
@@ -130,6 +137,51 @@ class _DesktopNavigationShellState extends State<DesktopNavigationShell> with Wi
         ),
       ).whenComplete(() {
         _pairingDialogOpen = false;
+      });
+    });
+  }
+
+  void _onPendingDownloadChanged() {
+    if (!mounted) return;
+    final req =
+        LocalSyncServer.instance.downloadController.pendingRequestNotifier.value;
+    if (req == null) {
+      if (_downloadDialogOpen) {
+        _downloadDialogOpen = false;
+        _shownDownloadRequestId = null;
+        Navigator.of(context, rootNavigator: true).maybePop();
+      }
+      return;
+    }
+
+    if (_shownDownloadRequestId == req.requestId || _downloadDialogOpen) return;
+    _shownDownloadRequestId = req.requestId;
+    _downloadDialogOpen = true;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => DownloadApprovalDialog(
+          request: req,
+          onAccept: () {
+            LocalSyncServer.instance.downloadController.approve(req.requestId);
+            if (_downloadDialogOpen) {
+              _downloadDialogOpen = false;
+              Navigator.of(dialogContext).pop();
+            }
+          },
+          onReject: () {
+            LocalSyncServer.instance.downloadController.reject(req.requestId);
+            if (_downloadDialogOpen) {
+              _downloadDialogOpen = false;
+              Navigator.of(dialogContext).pop();
+            }
+          },
+        ),
+      ).whenComplete(() {
+        _downloadDialogOpen = false;
       });
     });
   }
@@ -429,6 +481,8 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
   bool _holdsMobileListeningLease = false;
   final Set<String> _dismissedRemoteHostIds = {};
   DiscoveredNode? _detectedPlayingHost;
+  String? _shownMobileDownloadRequestId;
+  bool _mobileDownloadDialogOpen = false;
 
   @override
   void initState() {
@@ -438,6 +492,8 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
     if (PlatformCapabilities.canActAsRemoteController) {
       _initMobileRemoteDetection();
     }
+    LocalSyncServer.instance.downloadController.pendingRequestNotifier
+        .addListener(_onMobilePendingDownloadChanged);
     _playbackErrorSub = AudioPlayerService.instance.playbackErrorStream.listen((msg) {
       if (!mounted) return;
       AppToast.showText(
@@ -469,6 +525,8 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
   void dispose() {
     _playbackErrorSub?.cancel();
     _beaconNodesSub?.cancel();
+    LocalSyncServer.instance.downloadController.pendingRequestNotifier
+        .removeListener(_onMobilePendingDownloadChanged);
     if (_holdsMobileListeningLease) {
       _holdsMobileListeningLease = false;
       OrpheusBeaconService.instance.releaseListening();
@@ -501,6 +559,54 @@ class _MobileNavigationShellState extends State<MobileNavigationShell>
     if (mounted) {
       setState(() {});
     }
+  }
+
+  void _onMobilePendingDownloadChanged() {
+    if (!mounted) return;
+    final req =
+        LocalSyncServer.instance.downloadController.pendingRequestNotifier.value;
+    if (req == null) {
+      if (_mobileDownloadDialogOpen) {
+        _mobileDownloadDialogOpen = false;
+        _shownMobileDownloadRequestId = null;
+        Navigator.of(context, rootNavigator: true).maybePop();
+      }
+      return;
+    }
+
+    if (_shownMobileDownloadRequestId == req.requestId ||
+        _mobileDownloadDialogOpen) {
+      return;
+    }
+    _shownMobileDownloadRequestId = req.requestId;
+    _mobileDownloadDialogOpen = true;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => DownloadApprovalDialog(
+          request: req,
+          onAccept: () {
+            LocalSyncServer.instance.downloadController.approve(req.requestId);
+            if (_mobileDownloadDialogOpen) {
+              _mobileDownloadDialogOpen = false;
+              Navigator.of(dialogContext).pop();
+            }
+          },
+          onReject: () {
+            LocalSyncServer.instance.downloadController.reject(req.requestId);
+            if (_mobileDownloadDialogOpen) {
+              _mobileDownloadDialogOpen = false;
+              Navigator.of(dialogContext).pop();
+            }
+          },
+        ),
+      ).whenComplete(() {
+        _mobileDownloadDialogOpen = false;
+      });
+    });
   }
 
   void _refreshDetectedPlayingHost(List<DiscoveredNode> nodes) {
