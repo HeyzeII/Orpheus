@@ -165,6 +165,7 @@ class OrpheusBeaconService {
   static const String kProtocolVersion = '1.0.0';
   static const int kDefaultBeaconPort = 42424;
   static const Duration kDefaultBeaconInterval = Duration(seconds: 3);
+  static const Duration kMobileIdleBeaconInterval = Duration(seconds: 15);
   static const Duration kDefaultNodeTimeout = Duration(seconds: 10);
   static const Duration kDefaultManualKeepAliveInterval = Duration(seconds: 8);
   static const int kDefaultMaxManualPingFailures = 3;

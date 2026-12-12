@@ -71,10 +71,14 @@ class RemoteControlSessionManager {
   static const Duration kDefaultGraceWindow = Duration(seconds: 15);
   static const Duration kDefaultReconnectInterval = Duration(seconds: 2);
   static const Duration kDefaultPollInterval = Duration(seconds: 1);
+  static const Duration kDefaultPausedPollInterval = Duration(seconds: 4);
+  static const Duration kDefaultBackgroundUiPollInterval = Duration(seconds: 4);
 
   final Duration graceWindow;
   final Duration reconnectInterval;
   final Duration pollInterval;
+  final Duration pausedPollInterval;
+  final Duration backgroundUiPollInterval;
   final EphemeralRemoteArtStore artStore;
   final DateTime Function() _now;
 
@@ -105,12 +109,16 @@ class RemoteControlSessionManager {
   bool _isPollingSnapshot = false;
   bool _isReconnectingTick = false;
   bool _isBackgroundSuspended = false;
+  bool _isRemoteViewVisible = false;
+  Duration? _activePollInterval;
   bool _disposed = false;
 
   RemoteControlSessionManager({
     this.graceWindow = kDefaultGraceWindow,
     this.reconnectInterval = kDefaultReconnectInterval,
     this.pollInterval = kDefaultPollInterval,
+    this.pausedPollInterval = kDefaultPausedPollInterval,
+    this.backgroundUiPollInterval = kDefaultBackgroundUiPollInterval,
     EphemeralRemoteArtStore? artStore,
     DateTime Function()? nowProvider,
     this.requestPair,
@@ -131,6 +139,34 @@ class RemoteControlSessionManager {
   String? get sessionToken => _sessionToken;
   bool get isConnected => state == RemoteSessionState.connected;
   bool get isBackgroundSuspended => _isBackgroundSuspended;
+  bool get isRemoteUiActive => _isRemoteViewVisible;
+
+  @visibleForTesting
+  Duration get currentEffectivePollInterval => _computeEffectivePollInterval();
+
+  Duration _computeEffectivePollInterval() {
+    if (!_isRemoteViewVisible) {
+      return backgroundUiPollInterval;
+    }
+    if (snapshotNotifier.value?.isPlaying == true) {
+      return pollInterval;
+    }
+    return pausedPollInterval;
+  }
+
+  /// Notifies the session manager whether [RemoteControlView] is currently
+  /// visible in the foreground UI so polling can adapt between active (1s) and
+  /// background-chip / paused (4s) cadence.
+  void setRemoteUiActive(bool active) {
+    if (_disposed || _isRemoteViewVisible == active) return;
+    _isRemoteViewVisible = active;
+    if (state == RemoteSessionState.connected && !_isBackgroundSuspended) {
+      _syncPollingCadence();
+      if (active) {
+        unawaited(refreshSnapshot());
+      }
+    }
+  }
 
   bool _isUnauthorizedError(Object error) {
     return error is LocalSyncClientException &&
@@ -236,10 +272,28 @@ class RemoteControlSessionManager {
 
   void _startSnapshotPolling() {
     _pollTimer?.cancel();
-    if (fetchSnapshot == null) return;
-    _pollTimer = Timer.periodic(pollInterval, (_) {
+    if (fetchSnapshot == null) {
+      _activePollInterval = null;
+      return;
+    }
+    final interval = _computeEffectivePollInterval();
+    _activePollInterval = interval;
+    _pollTimer = Timer.periodic(interval, (_) {
       unawaited(refreshSnapshot());
     });
+  }
+
+  void _syncPollingCadence() {
+    if (_disposed ||
+        _isBackgroundSuspended ||
+        state != RemoteSessionState.connected ||
+        fetchSnapshot == null) {
+      return;
+    }
+    final nextInterval = _computeEffectivePollInterval();
+    if (_pollTimer == null || _activePollInterval != nextInterval) {
+      _startSnapshotPolling();
+    }
   }
 
   /// Fetches the latest [RemotePlaybackSnapshot] from the connected host.
@@ -261,6 +315,7 @@ class RemoteControlSessionManager {
         return;
       }
       snapshotNotifier.value = snap;
+      _syncPollingCadence();
       await _syncEphemeralArt(host, token, snap.currentTrack);
     } catch (e) {
       if (!_disposed && _isUnauthorizedError(e)) {
@@ -340,6 +395,7 @@ class RemoteControlSessionManager {
     _isBackgroundSuspended = true;
     _pollTimer?.cancel();
     _pollTimer = null;
+    _activePollInterval = null;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _reconnectDeadline = null;
@@ -359,6 +415,7 @@ class RemoteControlSessionManager {
 
     _pollTimer?.cancel();
     _pollTimer = null;
+    _activePollInterval = null;
     _reconnectTimer?.cancel();
     _reconnectDeadline = _now().add(graceWindow);
     stateNotifier.value = RemoteSessionState.reconnecting;
@@ -376,6 +433,7 @@ class RemoteControlSessionManager {
     }
     _pollTimer?.cancel();
     _pollTimer = null;
+    _activePollInterval = null;
     _reconnectDeadline = _now().add(graceWindow);
     stateNotifier.value = RemoteSessionState.reconnecting;
 
@@ -422,6 +480,7 @@ class RemoteControlSessionManager {
       _reconnectDeadline = null;
       stateNotifier.value = RemoteSessionState.connected;
       snapshotNotifier.value = snap;
+      _syncPollingCadence();
       await _syncEphemeralArt(host, token, snap.currentTrack);
       _startSnapshotPolling();
     } catch (e) {
@@ -506,6 +565,7 @@ class RemoteControlSessionManager {
   void _clearTransientSession({required RemoteSessionState nextState}) {
     _pollTimer?.cancel();
     _pollTimer = null;
+    _activePollInterval = null;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _pairPollTimer?.cancel();

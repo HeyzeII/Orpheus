@@ -1,6 +1,6 @@
 import 'dart:async';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/network/ephemeral_remote_art_store.dart';
@@ -52,8 +52,8 @@ class RemoteControlView extends StatefulWidget {
 class _RemoteControlViewState extends State<RemoteControlView> {
   late final RemoteControlSessionManager _manager;
   late final EphemeralRemoteArtStore _artStore;
+  late final ValueNotifier<RemotePlaybackSnapshot?> _structuralSnapshotNotifier;
 
-  double? _draggingSeekMs;
   double? _draggingVolume;
   bool _showPlaylistsTab = false;
   bool _loadingPlaylists = false;
@@ -91,6 +91,49 @@ class _RemoteControlViewState extends State<RemoteControlView> {
     _manager =
         widget.sessionManager ?? RemoteControlCoordinator.instance.sessionManager;
     _artStore = widget.artStore ?? _manager.artStore;
+    _structuralSnapshotNotifier =
+        ValueNotifier<RemotePlaybackSnapshot?>(_manager.snapshotNotifier.value);
+    _manager.snapshotNotifier.addListener(_onSnapshotChanged);
+    _manager.setRemoteUiActive(true);
+  }
+
+  @override
+  void dispose() {
+    _manager.setRemoteUiActive(false);
+    _manager.snapshotNotifier.removeListener(_onSnapshotChanged);
+    _structuralSnapshotNotifier.dispose();
+    super.dispose();
+  }
+
+  void _onSnapshotChanged() {
+    final next = _manager.snapshotNotifier.value;
+    final prev = _structuralSnapshotNotifier.value;
+    if (_isStructurallyDifferent(prev, next)) {
+      _structuralSnapshotNotifier.value = next;
+    }
+  }
+
+  static bool _isStructurallyDifferent(
+    RemotePlaybackSnapshot? a,
+    RemotePlaybackSnapshot? b,
+  ) {
+    if (identical(a, b)) return false;
+    if (a == null || b == null) return true;
+    if (a.isPlaying != b.isPlaying ||
+        (a.volume - b.volume).abs() > 0.005 ||
+        a.contextName != b.contextName ||
+        a.currentTrack?.id != b.currentTrack?.id ||
+        a.currentTrack?.title != b.currentTrack?.title ||
+        a.currentTrack?.effectiveArtKey != b.currentTrack?.effectiveArtKey ||
+        a.upcomingQueue.length != b.upcomingQueue.length) {
+      return true;
+    }
+    for (var i = 0; i < a.upcomingQueue.length; i++) {
+      if (a.upcomingQueue[i].id != b.upcomingQueue[i].id) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<void> _send(RemoteCommand command) async {
@@ -328,12 +371,9 @@ class _RemoteControlViewState extends State<RemoteControlView> {
 
   Widget _buildConnectedBody({required bool isReconnecting}) {
     return ValueListenableBuilder<RemotePlaybackSnapshot?>(
-      valueListenable: _manager.snapshotNotifier,
+      valueListenable: _structuralSnapshotNotifier,
       builder: (context, snapshot, _) {
         final track = snapshot?.currentTrack;
-        final durMs = (snapshot?.durationMs ?? 0).clamp(0, 1 << 30);
-        final posMs = (_draggingSeekMs?.round() ?? snapshot?.positionMs ?? 0)
-            .clamp(0, durMs > 0 ? durMs : 1);
         final volume =
             (_draggingVolume ?? snapshot?.volume ?? 1.0).clamp(0.0, 1.0);
         final isPlaying = snapshot?.isPlaying ?? false;
@@ -453,43 +493,13 @@ class _RemoteControlViewState extends State<RemoteControlView> {
             ],
             const SizedBox(height: 18),
 
-            // Seek bar
-            Slider(
-              value: posMs.toDouble().clamp(0.0, durMs > 0 ? durMs.toDouble() : 1.0),
-              min: 0,
-              max: durMs > 0 ? durMs.toDouble() : 1.0,
-              onChanged: durMs > 0 && !isReconnecting
-                  ? (v) => setState(() => _draggingSeekMs = v)
-                  : null,
-              onChangeEnd: durMs > 0 && !isReconnecting
-                  ? (v) {
-                      setState(() => _draggingSeekMs = null);
-                      unawaited(_send(RemoteCommand.seek(v.round())));
-                    }
-                  : null,
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    _formatMs(posMs),
-                    style: const TextStyle(
-                      fontFamily: 'JetBrainsMono',
-                      fontSize: 11.5,
-                      color: AppTheme.textSecondary,
-                    ),
-                  ),
-                  Text(
-                    _formatMs(durMs),
-                    style: const TextStyle(
-                      fontFamily: 'JetBrainsMono',
-                      fontSize: 11.5,
-                      color: AppTheme.textSecondary,
-                    ),
-                  ),
-                ],
+            // Seek bar (isolated RepaintBoundary so 1s ticks don't rebuild queue)
+            RepaintBoundary(
+              child: _RemoteSeekBarSection(
+                snapshotNotifier: _manager.snapshotNotifier,
+                isReconnecting: isReconnecting,
+                formatMs: _formatMs,
+                onSeek: (posMs) => _send(RemoteCommand.seek(posMs)),
               ),
             ),
             const SizedBox(height: 12),
@@ -902,6 +912,83 @@ class _SectionTabChip extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _RemoteSeekBarSection extends StatefulWidget {
+  const _RemoteSeekBarSection({
+    required this.snapshotNotifier,
+    required this.isReconnecting,
+    required this.formatMs,
+    required this.onSeek,
+  });
+
+  final ValueListenable<RemotePlaybackSnapshot?> snapshotNotifier;
+  final bool isReconnecting;
+  final String Function(int ms) formatMs;
+  final Future<void> Function(int posMs) onSeek;
+
+  @override
+  State<_RemoteSeekBarSection> createState() => _RemoteSeekBarSectionState();
+}
+
+class _RemoteSeekBarSectionState extends State<_RemoteSeekBarSection> {
+  double? _draggingSeekMs;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<RemotePlaybackSnapshot?>(
+      valueListenable: widget.snapshotNotifier,
+      builder: (context, snapshot, _) {
+        final durMs = (snapshot?.durationMs ?? 0).clamp(0, 1 << 30);
+        final posMs = (_draggingSeekMs?.round() ?? snapshot?.positionMs ?? 0)
+            .clamp(0, durMs > 0 ? durMs : 1);
+
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Slider(
+              value: posMs.toDouble().clamp(0.0, durMs > 0 ? durMs.toDouble() : 1.0),
+              min: 0,
+              max: durMs > 0 ? durMs.toDouble() : 1.0,
+              onChanged: durMs > 0 && !widget.isReconnecting
+                  ? (v) => setState(() => _draggingSeekMs = v)
+                  : null,
+              onChangeEnd: durMs > 0 && !widget.isReconnecting
+                  ? (v) {
+                      setState(() => _draggingSeekMs = null);
+                      unawaited(widget.onSeek(v.round()));
+                    }
+                  : null,
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    widget.formatMs(posMs),
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 11.5,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  Text(
+                    widget.formatMs(durMs),
+                    style: const TextStyle(
+                      fontFamily: 'JetBrainsMono',
+                      fontSize: 11.5,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

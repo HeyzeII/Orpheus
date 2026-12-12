@@ -19,6 +19,7 @@ import 'core/services/desktop_window_service.dart';
 import 'core/services/linux_mpris_service.dart';
 import 'core/services/widget_sync_service.dart';
 import 'core/utils/debug_logger.dart';
+import 'core/utils/platform_capabilities.dart';
 import 'ui/layouts/main_shell.dart';
 import 'ui/theme/app_theme.dart';
 
@@ -114,7 +115,11 @@ Future<void> runOrpheusStartupSequence() async {
           await LocalSyncServer.instance.start();
         }
         if (!OrpheusBeaconService.instance.isAnnouncing) {
-          await OrpheusBeaconService.instance.startAnnouncing();
+          await OrpheusBeaconService.instance.startAnnouncing(
+            interval: PlatformCapabilities.isMobilePlatform
+                ? OrpheusBeaconService.kMobileIdleBeaconInterval
+                : OrpheusBeaconService.kDefaultBeaconInterval,
+          );
         }
         OrpheusBeaconService.instance.startConnectivityMonitoring();
       } catch (e) {

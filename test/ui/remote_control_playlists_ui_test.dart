@@ -115,6 +115,32 @@ void main() {
       expect(sentCommands.first.playlistId, 'pl-chill');
       expect(sentCommands.first.index, 1);
 
+      // Verify RemoteControlView activates adaptive UI polling while mounted
+      expect(manager.isRemoteUiActive, isTrue);
+
+      // Updating only positionMs updates the isolated seekbar timestamp without
+      // resetting the active Playlists tab state.
+      expect(find.text('0:10'), findsOneWidget);
+      manager.snapshotNotifier.value = RemotePlaybackSnapshot(
+        isPlaying: true,
+        positionMs: 45000,
+        durationMs: 180000,
+        contextName: 'Chill Mix',
+        currentTrack: RemoteTrackInfo(
+          id: 't0',
+          title: 'Current Song',
+          artist: 'Artist 0',
+          durationMs: 180000,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('0:45'), findsOneWidget);
+      expect(find.text('Track Beta'), findsOneWidget);
+
+      // Unmounting RemoteControlView restores background-chip polling cadence.
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(manager.isRemoteUiActive, isFalse);
+
       manager.dispose();
     });
   });
