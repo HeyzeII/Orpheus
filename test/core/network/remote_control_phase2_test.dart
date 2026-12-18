@@ -77,6 +77,15 @@ class _FakePlayerAdapter implements RemotePlayerAdapter {
   }
 
   @override
+  bool isTrackLiked(String trackId) => false;
+  @override
+  Future<bool> toggleTrackLike(String trackId) async => true;
+  @override
+  Future<void> toggleShuffle() async => shuffleEnabled = !shuffleEnabled;
+  @override
+  Future<void> toggleRepeat() async {}
+
+  @override
   Future<void> seek(Duration pos) async {
     position = pos;
   }

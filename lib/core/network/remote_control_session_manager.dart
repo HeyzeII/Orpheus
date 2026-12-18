@@ -110,6 +110,7 @@ class RemoteControlSessionManager {
   bool _isReconnectingTick = false;
   bool _isBackgroundSuspended = false;
   bool _isRemoteViewVisible = false;
+  int _commandEpoch = 0;
   Duration? _activePollInterval;
   bool _disposed = false;
 
@@ -309,9 +310,13 @@ class RemoteControlSessionManager {
     if (host == null || token == null || fetcher == null) return;
 
     _isPollingSnapshot = true;
+    final startEpoch = _commandEpoch;
     try {
       final snap = await fetcher(host, token);
-      if (_disposed || _isBackgroundSuspended || state != RemoteSessionState.connected) {
+      if (_disposed ||
+          _isBackgroundSuspended ||
+          state != RemoteSessionState.connected ||
+          _commandEpoch != startEpoch) {
         return;
       }
       snapshotNotifier.value = snap;
@@ -367,6 +372,7 @@ class RemoteControlSessionManager {
       throw StateError('Transporte de comandos no disponible.');
     }
 
+    _commandEpoch++;
     try {
       await sender(host, token, command);
     } catch (e) {

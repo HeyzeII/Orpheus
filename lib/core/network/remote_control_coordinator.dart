@@ -104,10 +104,10 @@ class RemoteControlCoordinator {
     return sessionManager.connectToHost(host);
   }
 
-  /// Sends a [RemoteCommand] to the connected desktop host and refreshes art if needed.
+  /// Sends a [RemoteCommand] to the connected desktop host (snapshot is updated
+  /// directly from the command response).
   Future<void> sendCommand(RemoteCommand command) async {
     await sessionManager.sendCommand(command);
-    unawaited(sessionManager.refreshSnapshot());
   }
 
   /// Terminates the active session and purges in-memory artwork.

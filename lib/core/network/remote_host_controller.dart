@@ -39,6 +39,10 @@ abstract class RemotePlayerAdapter {
     int initialIndex = 0,
     String? contextName,
   });
+  bool isTrackLiked(String trackId);
+  Future<bool> toggleTrackLike(String trackId);
+  Future<void> toggleShuffle();
+  Future<void> toggleRepeat();
 }
 
 class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
@@ -93,6 +97,16 @@ class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
         initialIndex: initialIndex,
         contextName: contextName,
       );
+  @override
+  bool isTrackLiked(String trackId) =>
+      LocalDatabase.instance.likedTrackIdsNotifier.value.contains(trackId);
+  @override
+  Future<bool> toggleTrackLike(String trackId) =>
+      LocalDatabase.instance.toggleLikeOptimistic(trackId);
+  @override
+  Future<void> toggleShuffle() async => _service.toggleShuffle();
+  @override
+  Future<void> toggleRepeat() async => _service.toggleRepeat();
 }
 
 /// Thrown when a client exceeds pairing request rate/cooldown limits or tries
@@ -444,6 +458,7 @@ class RemoteHostController {
               durationMs: track.duration * 1000,
               artHash: hasArt ? _artHashFor(track.trackId, coverPath) : null,
               hasArt: hasArt,
+              isLiked: _player.isTrackLiked(track.trackId),
             ),
       upcomingQueue: upcoming,
       updatedAtMs: _now().toUtc().millisecondsSinceEpoch,
@@ -512,6 +527,22 @@ class RemoteHostController {
             contextName: entry.playlist.name,
           );
         }
+        break;
+      case RemoteCommandType.toggleLike:
+        final activeTrackId = _player.currentTrack?.trackId;
+        final requestedTrackId = command.trackId?.trim();
+        final targetTrackId = (requestedTrackId != null && requestedTrackId.isNotEmpty)
+            ? requestedTrackId
+            : activeTrackId;
+        if (targetTrackId != null && targetTrackId.isNotEmpty) {
+          await _player.toggleTrackLike(targetTrackId);
+        }
+        break;
+      case RemoteCommandType.toggleShuffle:
+        await _player.toggleShuffle();
+        break;
+      case RemoteCommandType.toggleRepeat:
+        await _player.toggleRepeat();
         break;
     }
     return buildSnapshot();

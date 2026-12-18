@@ -72,6 +72,7 @@ class RemoteTrackInfo {
   final int durationMs;
   final String? artHash;
   final bool hasArt;
+  final bool isLiked;
 
   RemoteTrackInfo({
     required this.id,
@@ -81,7 +82,30 @@ class RemoteTrackInfo {
     int durationMs = 0,
     this.artHash,
     this.hasArt = false,
+    this.isLiked = false,
   }) : durationMs = durationMs < 0 ? 0 : durationMs;
+
+  RemoteTrackInfo copyWith({
+    String? id,
+    String? title,
+    String? artist,
+    String? album,
+    int? durationMs,
+    String? artHash,
+    bool? hasArt,
+    bool? isLiked,
+  }) {
+    return RemoteTrackInfo(
+      id: id ?? this.id,
+      title: title ?? this.title,
+      artist: artist ?? this.artist,
+      album: album ?? this.album,
+      durationMs: durationMs ?? this.durationMs,
+      artHash: artHash ?? this.artHash,
+      hasArt: hasArt ?? this.hasArt,
+      isLiked: isLiked ?? this.isLiked,
+    );
+  }
 
   /// Cache key used by `EphemeralRemoteArtStore` to detect artwork changes.
   String get effectiveArtKey {
@@ -98,6 +122,7 @@ class RemoteTrackInfo {
         'durationMs': durationMs,
         'artHash': artHash,
         'hasArt': hasArt,
+        'isLiked': isLiked,
       };
 
   factory RemoteTrackInfo.fromJson(Map<String, dynamic> json) {
@@ -113,6 +138,7 @@ class RemoteTrackInfo {
       durationMs: _readNonNegInt(json['durationMs']),
       artHash: artHash,
       hasArt: json['hasArt'] == true,
+      isLiked: json['isLiked'] == true,
     );
   }
 }
@@ -305,6 +331,9 @@ enum RemoteCommandType {
   setVolume,
   skipToIndex,
   playPlaylist,
+  toggleLike,
+  toggleShuffle,
+  toggleRepeat,
 }
 
 /// Typed remote-control command with range-validated payload parameters.
@@ -314,6 +343,7 @@ class RemoteCommand {
   final double? volume;
   final int? index;
   final String? playlistId;
+  final String? trackId;
 
   const RemoteCommand._({
     required this.type,
@@ -321,6 +351,7 @@ class RemoteCommand {
     this.volume,
     this.index,
     this.playlistId,
+    this.trackId,
   });
 
   const RemoteCommand.play() : this._(type: RemoteCommandType.play);
@@ -364,12 +395,27 @@ class RemoteCommand {
     );
   }
 
+  factory RemoteCommand.toggleLike({String? trackId}) {
+    final clean = trackId?.trim();
+    return RemoteCommand._(
+      type: RemoteCommandType.toggleLike,
+      trackId: (clean != null && clean.isNotEmpty) ? clean : null,
+    );
+  }
+
+  const RemoteCommand.toggleShuffle()
+      : this._(type: RemoteCommandType.toggleShuffle);
+
+  const RemoteCommand.toggleRepeat()
+      : this._(type: RemoteCommandType.toggleRepeat);
+
   Map<String, dynamic> toJson() => {
         'type': type.name,
         if (positionMs != null) 'positionMs': positionMs,
         if (volume != null) 'volume': volume,
         if (index != null) 'index': index,
         if (playlistId != null) 'playlistId': playlistId,
+        if (trackId != null) 'trackId': trackId,
       };
 
   factory RemoteCommand.fromJson(Map<String, dynamic> json) {
@@ -407,6 +453,15 @@ class RemoteCommand {
             ? (rawIdx.toInt() < 0 ? 0 : rawIdx.toInt())
             : null;
         return RemoteCommand.playPlaylist(rawId, index: idx);
+      case RemoteCommandType.toggleLike:
+        final rawTrackId = json['trackId']?.toString().trim();
+        return RemoteCommand.toggleLike(
+          trackId: (rawTrackId != null && rawTrackId.isNotEmpty) ? rawTrackId : null,
+        );
+      case RemoteCommandType.toggleShuffle:
+        return const RemoteCommand.toggleShuffle();
+      case RemoteCommandType.toggleRepeat:
+        return const RemoteCommand.toggleRepeat();
     }
   }
 }

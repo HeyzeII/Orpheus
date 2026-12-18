@@ -120,10 +120,13 @@ class _RemoteControlViewState extends State<RemoteControlView> {
     if (identical(a, b)) return false;
     if (a == null || b == null) return true;
     if (a.isPlaying != b.isPlaying ||
+        a.shuffle != b.shuffle ||
+        a.repeatMode != b.repeatMode ||
         (a.volume - b.volume).abs() > 0.005 ||
         a.contextName != b.contextName ||
         a.currentTrack?.id != b.currentTrack?.id ||
         a.currentTrack?.title != b.currentTrack?.title ||
+        a.currentTrack?.isLiked != b.currentTrack?.isLiked ||
         a.currentTrack?.effectiveArtKey != b.currentTrack?.effectiveArtKey ||
         a.upcomingQueue.length != b.upcomingQueue.length) {
       return true;
@@ -139,9 +142,6 @@ class _RemoteControlViewState extends State<RemoteControlView> {
   Future<void> _send(RemoteCommand command) async {
     try {
       await _manager.sendCommand(command);
-      if (widget.sessionManager == null) {
-        unawaited(_manager.refreshSnapshot());
-      }
     } catch (_) {
       // Errors trigger reconnecting state in RemoteControlSessionManager.
     }
@@ -151,6 +151,17 @@ class _RemoteControlViewState extends State<RemoteControlView> {
     await _manager.disconnect();
     if (mounted) {
       Navigator.of(context).maybePop();
+    }
+  }
+
+  String _repeatTooltip(String repeatMode) {
+    switch (repeatMode) {
+      case 'playlist':
+        return 'Repetir lista';
+      case 'single':
+        return 'Repetir pista';
+      default:
+        return 'Repetir desactivado';
     }
   }
 
@@ -438,34 +449,68 @@ class _RemoteControlViewState extends State<RemoteControlView> {
             ),
             const SizedBox(height: 20),
 
-            // Track metadata
-            Text(
-              track?.title ?? 'Sin pista activa',
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontFamily: 'Inter',
-                fontSize: 18,
-                fontWeight: FontWeight.w700,
-                color: AppTheme.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              track == null
-                  ? 'Esperando reproducción en escritorio'
-                  : (track.album.isNotEmpty
-                      ? '${track.artist} • ${track.album}'
-                      : track.artist),
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontFamily: 'Inter',
-                fontSize: 13.5,
-                color: AppTheme.textSecondary,
-              ),
+            // Track metadata + Like button
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                const SizedBox(width: 40),
+                Expanded(
+                  child: Column(
+                    children: [
+                      Text(
+                        track?.title ?? 'Sin pista activa',
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        track == null
+                            ? 'Esperando reproducción en escritorio'
+                            : (track.album.isNotEmpty
+                                ? '${track.artist} • ${track.album}'
+                                : track.artist),
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontFamily: 'Inter',
+                          fontSize: 13.5,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(
+                  width: 40,
+                  child: IconButton(
+                    iconSize: 22,
+                    tooltip: (track?.isLiked ?? false)
+                        ? 'Quitar de Me gusta'
+                        : 'Añadir a Me gusta',
+                    color: (track?.isLiked ?? false)
+                        ? AppTheme.accent
+                        : AppTheme.textSecondary,
+                    onPressed: (track == null || isReconnecting)
+                        ? null
+                        : () => _send(
+                              RemoteCommand.toggleLike(trackId: track.id),
+                            ),
+                    icon: Icon(
+                      (track?.isLiked ?? false)
+                          ? Icons.favorite_rounded
+                          : Icons.favorite_border_rounded,
+                    ),
+                  ),
+                ),
+              ],
             ),
             if (snapshot?.contextName != null) ...[
               const SizedBox(height: 6),
@@ -504,10 +549,24 @@ class _RemoteControlViewState extends State<RemoteControlView> {
             ),
             const SizedBox(height: 12),
 
-            // Transport controls
+            // Transport controls (Shuffle, Previous, Play/Pause, Next, Repeat)
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
+                IconButton(
+                  iconSize: 22,
+                  tooltip: (snapshot?.shuffle ?? false)
+                      ? 'Desactivar aleatorio'
+                      : 'Activar aleatorio',
+                  color: (snapshot?.shuffle ?? false)
+                      ? AppTheme.accent
+                      : AppTheme.textSecondary,
+                  onPressed: isReconnecting
+                      ? null
+                      : () => _send(const RemoteCommand.toggleShuffle()),
+                  icon: const Icon(Icons.shuffle_rounded),
+                ),
+                const SizedBox(width: 8),
                 IconButton(
                   iconSize: 34,
                   tooltip: 'Anterior',
@@ -517,7 +576,7 @@ class _RemoteControlViewState extends State<RemoteControlView> {
                       : () => _send(const RemoteCommand.previous()),
                   icon: const Icon(Icons.skip_previous_rounded),
                 ),
-                const SizedBox(width: 20),
+                const SizedBox(width: 16),
                 FloatingActionButton(
                   heroTag: 'remote_play_pause',
                   backgroundColor: AppTheme.accent,
@@ -530,7 +589,7 @@ class _RemoteControlViewState extends State<RemoteControlView> {
                     size: 32,
                   ),
                 ),
-                const SizedBox(width: 20),
+                const SizedBox(width: 16),
                 IconButton(
                   iconSize: 34,
                   tooltip: 'Siguiente',
@@ -539,6 +598,22 @@ class _RemoteControlViewState extends State<RemoteControlView> {
                       ? null
                       : () => _send(const RemoteCommand.next()),
                   icon: const Icon(Icons.skip_next_rounded),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  iconSize: 22,
+                  tooltip: _repeatTooltip(snapshot?.repeatMode ?? 'off'),
+                  color: (snapshot?.repeatMode ?? 'off') != 'off'
+                      ? AppTheme.accent
+                      : AppTheme.textSecondary,
+                  onPressed: isReconnecting
+                      ? null
+                      : () => _send(const RemoteCommand.toggleRepeat()),
+                  icon: Icon(
+                    (snapshot?.repeatMode ?? 'off') == 'single'
+                        ? Icons.repeat_one_rounded
+                        : Icons.repeat_rounded,
+                  ),
                 ),
               ],
             ),

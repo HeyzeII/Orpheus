@@ -59,6 +59,14 @@ class _SecPlayerAdapter implements RemotePlayerAdapter {
     int initialIndex = 0,
     String? contextName,
   }) async {}
+  @override
+  bool isTrackLiked(String trackId) => false;
+  @override
+  Future<bool> toggleTrackLike(String trackId) async => true;
+  @override
+  Future<void> toggleShuffle() async => shuffleEnabled = !shuffleEnabled;
+  @override
+  Future<void> toggleRepeat() async {}
 }
 
 void main() {
