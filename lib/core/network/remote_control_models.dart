@@ -149,19 +149,38 @@ class RemoteQueueItem {
   final String title;
   final String artist;
   final int durationMs;
+  final bool hasArt;
 
   RemoteQueueItem({
     required this.id,
     required this.title,
     required this.artist,
     int durationMs = 0,
+    this.hasArt = false,
   }) : durationMs = durationMs < 0 ? 0 : durationMs;
+
+  RemoteQueueItem copyWith({
+    String? id,
+    String? title,
+    String? artist,
+    int? durationMs,
+    bool? hasArt,
+  }) {
+    return RemoteQueueItem(
+      id: id ?? this.id,
+      title: title ?? this.title,
+      artist: artist ?? this.artist,
+      durationMs: durationMs ?? this.durationMs,
+      hasArt: hasArt ?? this.hasArt,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'title': title,
         'artist': artist,
         'durationMs': durationMs,
+        'hasArt': hasArt,
       };
 
   factory RemoteQueueItem.fromJson(Map<String, dynamic> json) {
@@ -170,6 +189,7 @@ class RemoteQueueItem {
       title: _readString(json['title'], fallback: 'Sin título'),
       artist: _readString(json['artist'], fallback: 'Artista desconocido'),
       durationMs: _readNonNegInt(json['durationMs']),
+      hasArt: json['hasArt'] == true,
     );
   }
 }

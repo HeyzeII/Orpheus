@@ -132,7 +132,8 @@ class _RemoteControlViewState extends State<RemoteControlView> {
       return true;
     }
     for (var i = 0; i < a.upcomingQueue.length; i++) {
-      if (a.upcomingQueue[i].id != b.upcomingQueue[i].id) {
+      if (a.upcomingQueue[i].id != b.upcomingQueue[i].id ||
+          a.upcomingQueue[i].hasArt != b.upcomingQueue[i].hasArt) {
         return true;
       }
     }
@@ -152,6 +153,13 @@ class _RemoteControlViewState extends State<RemoteControlView> {
     if (mounted) {
       Navigator.of(context).maybePop();
     }
+  }
+
+  String? _queueArtUrl(RemoteQueueItem item) {
+    if (!item.hasArt) return null;
+    final host = _manager.activeHost;
+    if (host == null) return null;
+    return 'http://${host.address.address}:${host.port}/api/v1/art/${item.id}';
   }
 
   String _repeatTooltip(String repeatMode) {
@@ -433,18 +441,33 @@ class _RemoteControlViewState extends State<RemoteControlView> {
 
             // Cover art (strictly in-memory via EphemeralRemoteArtStore)
             Center(
-              child: ValueListenableBuilder<Uint8List?>(
-                valueListenable: _artStore.bytesNotifier,
-                builder: (context, artBytes, _) {
-                  return TrackCoverArt(
-                    coverPath: null,
-                    memoryBytes: artBytes,
-                    width: 220,
-                    height: 220,
-                    borderRadius: BorderRadius.circular(16),
-                    fallbackIconSize: 54,
-                  );
-                },
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.08),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.45),
+                      blurRadius: 24,
+                      offset: const Offset(0, 10),
+                    ),
+                  ],
+                ),
+                child: ValueListenableBuilder<Uint8List?>(
+                  valueListenable: _artStore.bytesNotifier,
+                  builder: (context, artBytes, _) {
+                    return TrackCoverArt(
+                      coverPath: null,
+                      memoryBytes: artBytes,
+                      width: 220,
+                      height: 220,
+                      borderRadius: BorderRadius.circular(17),
+                      fallbackIconSize: 54,
+                    );
+                  },
+                ),
               ),
             ),
             const SizedBox(height: 20),
@@ -702,6 +725,40 @@ class _RemoteControlViewState extends State<RemoteControlView> {
             ),
             const SizedBox(height: 8),
             if (!_showPlaylistsTab) ...[
+              if (track != null) ...[
+                const Text(
+                  'Reproduciendo ahora',
+                  style: TextStyle(
+                    fontFamily: 'Inter',
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.textSecondary,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                _NowPlayingQueueCard(
+                  track: track,
+                  artStore: _artStore,
+                  isPlaying: isPlaying,
+                  isReconnecting: isReconnecting,
+                  contextName: snapshot?.contextName,
+                  onTogglePlayPause: () =>
+                      _send(const RemoteCommand.togglePlayPause()),
+                ),
+                const SizedBox(height: 16),
+              ],
+              const Text(
+                'A continuación',
+                style: TextStyle(
+                  fontFamily: 'Inter',
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.textSecondary,
+                  letterSpacing: 0.3,
+                ),
+              ),
+              const SizedBox(height: 6),
               if (queue.isEmpty)
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 12),
@@ -716,49 +773,79 @@ class _RemoteControlViewState extends State<RemoteControlView> {
                 )
               else
                 for (int i = 0; i < queue.length; i++)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    leading: Text(
-                      '${i + 1}',
-                      style: const TextStyle(
-                        fontFamily: 'JetBrainsMono',
-                        fontSize: 12,
-                        color: AppTheme.textHint,
+                  Padding(
+                    key: ValueKey('queue_item_${queue[i].id}_$i'),
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Material(
+                      color: AppTheme.bgSurface.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(10),
+                      clipBehavior: Clip.antiAlias,
+                      child: ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 2,
+                        ),
+                        dense: true,
+                        leading: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 18,
+                              child: Text(
+                                '${i + 1}',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  fontFamily: 'JetBrainsMono',
+                                  fontSize: 11.5,
+                                  color: AppTheme.textHint,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            TrackCoverArt(
+                              coverPath: _queueArtUrl(queue[i]),
+                              width: 40,
+                              height: 40,
+                              cacheWidth: 96,
+                              borderRadius: BorderRadius.circular(8),
+                              fallbackIconSize: 18,
+                            ),
+                          ],
+                        ),
+                        title: Text(
+                          queue[i].title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontFamily: 'Inter',
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          queue[i].artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontFamily: 'Inter',
+                            fontSize: 12,
+                            color: AppTheme.textSecondary,
+                          ),
+                        ),
+                        trailing: Text(
+                          _formatMs(queue[i].durationMs),
+                          style: const TextStyle(
+                            fontFamily: 'JetBrainsMono',
+                            fontSize: 11.5,
+                            color: AppTheme.textHint,
+                          ),
+                        ),
+                        onTap: isReconnecting
+                            ? null
+                            : () => _send(RemoteCommand.skipToIndex(i)),
                       ),
                     ),
-                    title: Text(
-                      queue[i].title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.textPrimary,
-                      ),
-                    ),
-                    subtitle: Text(
-                      queue[i].artist,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontFamily: 'Inter',
-                        fontSize: 12,
-                        color: AppTheme.textSecondary,
-                      ),
-                    ),
-                    trailing: Text(
-                      _formatMs(queue[i].durationMs),
-                      style: const TextStyle(
-                        fontFamily: 'JetBrainsMono',
-                        fontSize: 11.5,
-                        color: AppTheme.textHint,
-                      ),
-                    ),
-                    onTap: isReconnecting
-                        ? null
-                        : () => _send(RemoteCommand.skipToIndex(i)),
                   ),
             ] else ...[
               _buildPlaylistsSection(isReconnecting: isReconnecting),
@@ -947,6 +1034,117 @@ class _RemoteControlViewState extends State<RemoteControlView> {
             ),
         ],
       ],
+    );
+  }
+}
+
+class _NowPlayingQueueCard extends StatelessWidget {
+  const _NowPlayingQueueCard({
+    required this.track,
+    required this.artStore,
+    required this.isPlaying,
+    required this.isReconnecting,
+    required this.onTogglePlayPause,
+    this.contextName,
+  });
+
+  final RemoteTrackInfo track;
+  final EphemeralRemoteArtStore artStore;
+  final bool isPlaying;
+  final bool isReconnecting;
+  final VoidCallback onTogglePlayPause;
+  final String? contextName;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppTheme.bgSurface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: AppTheme.accent.withValues(alpha: 0.35),
+        ),
+      ),
+      child: Row(
+        children: [
+          ValueListenableBuilder<Uint8List?>(
+            valueListenable: artStore.bytesNotifier,
+            builder: (context, artBytes, _) {
+              return TrackCoverArt(
+                coverPath: null,
+                memoryBytes: artBytes,
+                width: 44,
+                height: 44,
+                cacheWidth: 96,
+                borderRadius: BorderRadius.circular(8),
+                fallbackIconSize: 20,
+              );
+            },
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontFamily: 'Inter',
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  contextName != null
+                      ? '${track.artist} • $contextName'
+                      : track.artist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontFamily: 'Inter',
+                    fontSize: 12,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: AppTheme.accent.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              isPlaying ? 'Reproduciendo' : 'En pausa',
+              style: const TextStyle(
+                fontFamily: 'Inter',
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                color: AppTheme.accent,
+              ),
+            ),
+          ),
+          IconButton(
+            iconSize: 26,
+            tooltip: isPlaying ? 'Pausar' : 'Reproducir',
+            color: AppTheme.accent,
+            onPressed: isReconnecting ? null : onTogglePlayPause,
+            icon: Icon(
+              isPlaying
+                  ? Icons.pause_circle_outline_rounded
+                  : Icons.play_circle_outline_rounded,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -629,11 +629,13 @@ class RemoteHostController {
   }
 
   static RemoteQueueItem _toQueueItem(Track t) {
+    final coverPath = t.customMetadata.customCoverPath?.trim();
     return RemoteQueueItem(
       id: t.trackId,
       title: t.displayTitle,
       artist: t.displayArtist,
       durationMs: t.duration * 1000,
+      hasArt: coverPath != null && coverPath.isNotEmpty,
     );
   }
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -158,6 +159,10 @@ void main() {
       addTearDown(manager.dispose);
 
       await manager.connectToHost(_makeDesktopNode());
+      tester.view.physicalSize = const Size(430, 932);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(
         MaterialApp(
@@ -171,20 +176,32 @@ void main() {
 
       expect(find.text('MacBook Studio'), findsOneWidget);
       expect(find.text('Conectado'), findsOneWidget);
-      expect(find.text('Midnight Echo'), findsOneWidget);
+      // Appears in main header and in the "Reproduciendo ahora" queue card
+      expect(find.text('Midnight Echo'), findsNWidgets(2));
       expect(find.text('Orpheus Band • LAN Sessions'), findsOneWidget);
       expect(find.text('65%'), findsOneWidget);
+      expect(find.text('Reproduciendo ahora'), findsOneWidget);
+      expect(find.text('Reproduciendo'), findsOneWidget);
+      expect(find.text('A continuación'), findsOneWidget);
 
-      // Verify TrackCoverArt uses MemoryImage from EphemeralRemoteArtStore
-      final coverWidget = tester.widget<TrackCoverArt>(find.byType(TrackCoverArt));
-      expect(coverWidget.memoryBytes, equals(_kSamplePngBytes));
+      // Verify main cover and queue card use MemoryImage from EphemeralRemoteArtStore,
+      // and queue item without hasArt uses safe fallback (coverPath == null).
+      final covers = tester.widgetList<TrackCoverArt>(find.byType(TrackCoverArt)).toList();
+      expect(covers.length, 3);
+      expect(covers[0].memoryBytes, equals(_kSamplePngBytes));
+      expect(covers[1].memoryBytes, equals(_kSamplePngBytes));
+      expect(covers[2].width, 40);
+      expect(covers[2].height, 40);
+      expect(covers[2].cacheWidth, 96);
+      expect(covers[2].coverPath, isNull);
 
-      // Trigger play/pause and queue skip (scroll to queue item first)
+      // Trigger play/pause and queue skip (ensure queue item is visible first)
       await tester.tap(find.byIcon(Icons.pause_rounded));
       await tester.pump();
       expect(sentCommands.any((c) => c.type == RemoteCommandType.togglePlayPause), isTrue);
 
-      await tester.scrollUntilVisible(find.text('Next Horizon'), 200);
+      await tester.ensureVisible(find.text('Next Horizon'));
+      await tester.pumpAndSettle();
       expect(find.text('Next Horizon'), findsOneWidget);
       await tester.tap(find.text('Next Horizon'));
       await tester.pump();
@@ -198,6 +215,77 @@ void main() {
       await tester.pumpAndSettle();
       expect(manager.state, RemoteSessionState.disconnected);
       expect(artStore.bytes, isNull);
+    });
+
+    testWidgets('RemoteControlView builds /api/v1/art/<id> thumbnail URL when hasArt is true and host is active', (tester) async {
+      PlatformCapabilities.setOperatingSystemOverride('android');
+      final artStore = EphemeralRemoteArtStore();
+      final host = _makeDesktopNode(id: 'desk-art');
+
+      final manager = RemoteControlSessionManager(
+        pollInterval: const Duration(minutes: 5),
+        artStore: artStore,
+        requestPair: (_) async => const RemotePairResult(
+          status: RemotePairStatus.approved,
+          sessionToken: 'tok-art',
+        ),
+        fetchSnapshot: (_, __) async => RemotePlaybackSnapshot(
+          isPlaying: false,
+          positionMs: 10000,
+          durationMs: 180000,
+          currentTrack: RemoteTrackInfo(
+            id: 'trk-now',
+            title: 'Current Track',
+            artist: 'Artist',
+            durationMs: 180000,
+          ),
+          upcomingQueue: [
+            RemoteQueueItem(
+              id: 'trk-with-art',
+              title: 'Art Queue Track',
+              artist: 'Artist',
+              durationMs: 120000,
+              hasArt: true,
+            ),
+            RemoteQueueItem(
+              id: 'trk-no-art',
+              title: 'No Art Queue Track',
+              artist: 'Artist',
+              durationMs: 120000,
+              hasArt: false,
+            ),
+          ],
+        ),
+      );
+      addTearDown(manager.dispose);
+
+      await manager.connectToHost(host);
+      tester.view.physicalSize = const Size(430, 932);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      // Pump without a live HTTP server by mocking HttpClient via HttpOverrides
+      // so Image.network resolves cleanly in widget tests.
+      await HttpOverrides.runZoned(() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: RemoteControlView(
+              sessionManager: manager,
+              artStore: artStore,
+              initialHost: host,
+            ),
+          ),
+        );
+        await tester.pump();
+      }, createHttpClient: (_) => _MockImageHttpClient());
+
+      final covers = tester.widgetList<TrackCoverArt>(find.byType(TrackCoverArt)).toList();
+      // covers[0]: main, covers[1]: now playing card, covers[2]: with art, covers[3]: no art
+      expect(covers.length, 4);
+      expect(covers[2].coverPath, 'http://192.168.1.40:50505/api/v1/art/trk-with-art');
+      expect(covers[3].coverPath, isNull);
+      manager.dispose();
     });
 
     testWidgets('NearbyDevicesView shows Controlar only on mobile for controllable desktop nodes', (tester) async {
@@ -295,5 +383,65 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Abrir Control'), findsOneWidget);
     });
+
+    test('RemoteQueueItem.hasArt defaults to false and roundtrips in JSON/copyWith', () {
+      final item = RemoteQueueItem(
+        id: 'trk-q1',
+        title: 'Queue Track',
+        artist: 'Queue Artist',
+        durationMs: 150000,
+      );
+      expect(item.hasArt, isFalse);
+
+      final withArt = item.copyWith(hasArt: true);
+      final parsed = RemoteQueueItem.fromJson(withArt.toJson());
+      expect(parsed.hasArt, isTrue);
+      expect(parsed.id, 'trk-q1');
+    });
   });
+}
+
+class _MockImageHttpClient extends Fake implements HttpClient {
+  @override
+  bool autoUncompress = true;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async => _MockImageHttpClientRequest();
+}
+
+class _MockImageHttpClientRequest extends Fake implements HttpClientRequest {
+  @override
+  final HttpHeaders headers = _MockImageHttpHeaders();
+
+  @override
+  Future<HttpClientResponse> close() async => _MockImageHttpClientResponse();
+}
+
+class _MockImageHttpHeaders extends Fake implements HttpHeaders {}
+
+class _MockImageHttpClientResponse extends Fake implements HttpClientResponse {
+  @override
+  int get statusCode => HttpStatus.ok;
+
+  @override
+  int get contentLength => _kSamplePngBytes.length;
+
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      HttpClientResponseCompressionState.notCompressed;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    return Stream<List<int>>.fromIterable([_kSamplePngBytes]).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
 }
