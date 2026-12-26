@@ -848,7 +848,11 @@ class _RemoteControlViewState extends State<RemoteControlView> {
                     ),
                   ),
             ] else ...[
-              _buildPlaylistsSection(isReconnecting: isReconnecting),
+              _buildPlaylistsSection(
+                isReconnecting: isReconnecting,
+                activeTrackId: track?.id,
+                isPlaying: isPlaying,
+              ),
             ],
           ],
         );
@@ -856,7 +860,11 @@ class _RemoteControlViewState extends State<RemoteControlView> {
     );
   }
 
-  Widget _buildPlaylistsSection({required bool isReconnecting}) {
+  Widget _buildPlaylistsSection({
+    required bool isReconnecting,
+    String? activeTrackId,
+    bool isPlaying = false,
+  }) {
     if (_loadingPlaylists) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 20),
@@ -911,7 +919,12 @@ class _RemoteControlViewState extends State<RemoteControlView> {
     return Column(
       children: [
         for (final pl in playlists) ...[
-          _buildPlaylistCard(pl: pl, isReconnecting: isReconnecting),
+          _buildPlaylistCard(
+            pl: pl,
+            isReconnecting: isReconnecting,
+            activeTrackId: activeTrackId,
+            isPlaying: isPlaying,
+          ),
         ],
       ],
     );
@@ -920,6 +933,8 @@ class _RemoteControlViewState extends State<RemoteControlView> {
   Widget _buildPlaylistCard({
     required RemotePlaylistSummary pl,
     required bool isReconnecting,
+    String? activeTrackId,
+    bool isPlaying = false,
   }) {
     final isLiked = pl.playlistId == '__liked__' || pl.isDefault;
     final isExpanded = _expandedPlaylistId == pl.playlistId;
@@ -1082,101 +1097,136 @@ class _RemoteControlViewState extends State<RemoteControlView> {
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
               child: Column(
                 children: [
-                  for (int idx = 0; idx < pl.tracks.length; idx++)
-                    Material(
-                      key: ValueKey('playlist_track_${pl.playlistId}_$idx'),
-                      color: Colors.transparent,
-                      child: InkWell(
+                  for (int idx = 0; idx < pl.tracks.length; idx++) ...[
+                    () {
+                      final isTrackActive = activeTrackId != null &&
+                          pl.tracks[idx].id == activeTrackId;
+                      return Material(
+                        key: ValueKey('playlist_track_${pl.playlistId}_$idx'),
+                        color: isTrackActive
+                            ? AppTheme.accent.withValues(alpha: 0.12)
+                            : Colors.transparent,
                         borderRadius: BorderRadius.circular(8),
-                        onTap: isReconnecting
-                            ? null
-                            : () => _send(
-                                  RemoteCommand.playPlaylist(
-                                    pl.playlistId,
-                                    index: idx,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: isReconnecting
+                              ? null
+                              : () => _send(
+                                    RemoteCommand.playPlaylist(
+                                      pl.playlistId,
+                                      index: idx,
+                                    ),
                                   ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 7,
+                            ),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 22,
+                                  child: isTrackActive && isPlaying
+                                      ? const Icon(
+                                          Icons.equalizer_rounded,
+                                          size: 15,
+                                          color: AppTheme.accent,
+                                        )
+                                      : Text(
+                                          '${idx + 1}',
+                                          style: TextStyle(
+                                            fontFamily: 'JetBrainsMono',
+                                            fontSize: 11,
+                                            fontWeight: isTrackActive
+                                                ? FontWeight.w700
+                                                : FontWeight.w400,
+                                            color: isTrackActive
+                                                ? AppTheme.accent
+                                                : AppTheme.textHint,
+                                          ),
+                                        ),
                                 ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 7,
-                          ),
-                          child: Row(
-                            children: [
-                              SizedBox(
-                                width: 22,
-                                child: Text(
-                                  '${idx + 1}',
-                                  style: const TextStyle(
-                                    fontFamily: 'JetBrainsMono',
-                                    fontSize: 11,
-                                    color: AppTheme.textHint,
-                                  ),
-                                ),
-                              ),
-                              Expanded(
-                                child: Row(
-                                  children: [
-                                    Flexible(
-                                      flex: 3,
-                                      child: Text(
-                                        pl.tracks[idx].title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontFamily: 'Inter',
-                                          fontSize: 12.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: AppTheme.textPrimary,
+                                Expanded(
+                                  child: Row(
+                                    children: [
+                                      Flexible(
+                                        flex: 3,
+                                        child: Text(
+                                          pl.tracks[idx].title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontFamily: 'Inter',
+                                            fontSize: 12.5,
+                                            fontWeight: isTrackActive
+                                                ? FontWeight.w700
+                                                : FontWeight.w600,
+                                            color: isTrackActive
+                                                ? AppTheme.accent
+                                                : AppTheme.textPrimary,
+                                          ),
                                         ),
                                       ),
-                                    ),
-                                    const Text(
-                                      ' · ',
-                                      style: TextStyle(
-                                        fontFamily: 'Inter',
-                                        fontSize: 12,
-                                        color: AppTheme.textHint,
-                                      ),
-                                    ),
-                                    Flexible(
-                                      flex: 2,
-                                      child: Text(
-                                        pl.tracks[idx].artist,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
+                                      Text(
+                                        ' · ',
+                                        style: TextStyle(
                                           fontFamily: 'Inter',
                                           fontSize: 12,
-                                          color: AppTheme.textSecondary,
+                                          color: isTrackActive
+                                              ? AppTheme.accent
+                                                  .withValues(alpha: 0.85)
+                                              : AppTheme.textHint,
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                      Flexible(
+                                        flex: 2,
+                                        child: Text(
+                                          pl.tracks[idx].artist,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontFamily: 'Inter',
+                                            fontSize: 12,
+                                            color: isTrackActive
+                                                ? AppTheme.accent
+                                                    .withValues(alpha: 0.85)
+                                                : AppTheme.textSecondary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(width: 6),
-                              const Text(
-                                '· ',
-                                style: TextStyle(
-                                  fontFamily: 'Inter',
-                                  fontSize: 11,
-                                  color: AppTheme.textHint,
+                                const SizedBox(width: 6),
+                                Text(
+                                  '· ',
+                                  style: TextStyle(
+                                    fontFamily: 'Inter',
+                                    fontSize: 11,
+                                    color: isTrackActive
+                                        ? AppTheme.accent
+                                            .withValues(alpha: 0.85)
+                                        : AppTheme.textHint,
+                                  ),
                                 ),
-                              ),
-                              Text(
-                                _formatMs(pl.tracks[idx].durationMs),
-                                style: const TextStyle(
-                                  fontFamily: 'JetBrainsMono',
-                                  fontSize: 11,
-                                  color: AppTheme.textHint,
+                                Text(
+                                  _formatMs(pl.tracks[idx].durationMs),
+                                  style: TextStyle(
+                                    fontFamily: 'JetBrainsMono',
+                                    fontSize: 11,
+                                    color: isTrackActive
+                                        ? AppTheme.accent
+                                            .withValues(alpha: 0.85)
+                                        : AppTheme.textHint,
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                    ),
+                      );
+                    }(),
+                  ],
                 ],
               ),
             ),

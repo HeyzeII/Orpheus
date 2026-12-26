@@ -7,6 +7,7 @@ import 'package:orpheus/core/network/orpheus_beacon_service.dart';
 import 'package:orpheus/core/network/remote_control_models.dart';
 import 'package:orpheus/core/network/remote_control_session_manager.dart';
 import 'package:orpheus/core/utils/platform_capabilities.dart';
+import 'package:orpheus/ui/theme/app_theme.dart';
 import 'package:orpheus/ui/views/remote_control_view.dart';
 
 void main() {
@@ -284,6 +285,170 @@ void main() {
       await tester.tap(find.byTooltip('Cerrar playlist'));
       await tester.pumpAndSettle();
       expect(find.text('Ambient One'), findsNothing);
+
+      manager.dispose();
+    });
+
+    testWidgets(
+        'highlights active track in expanded playlist with AppTheme.accent, updates on track change, and ignores positionMs',
+        (tester) async {
+      PlatformCapabilities.setOperatingSystemOverride('android');
+
+      final host = DiscoveredNode(
+        deviceId: 'host-active-hl',
+        deviceName: 'Desktop',
+        platform: 'linux',
+        port: 50505,
+        address: InternetAddress.loopbackIPv4,
+        version: '1.0.0',
+        lastSeen: DateTime.now(),
+      );
+
+      final artStore = EphemeralRemoteArtStore();
+      final manager = RemoteControlSessionManager(
+        artStore: artStore,
+        pollInterval: const Duration(hours: 1),
+        requestPair: (_) async => const RemotePairResult(
+          status: RemotePairStatus.approved,
+          sessionToken: 'tok-active-hl',
+        ),
+        fetchSnapshot: (_, __) async => RemotePlaybackSnapshot(
+          isPlaying: true,
+          positionMs: 12000,
+          durationMs: 180000,
+          contextName: 'Partisan',
+          currentTrack: RemoteTrackInfo(
+            id: 't-p2',
+            title: 'Partisan Song Two',
+            artist: 'Band B',
+            durationMs: 180000,
+          ),
+        ),
+        fetchPlaylists: (_, __) async => [
+          RemotePlaylistSummary(
+            playlistId: 'pl-partisan',
+            name: 'Partisan',
+            tracks: [
+              RemoteQueueItem(
+                id: 't-p1',
+                title: 'Partisan Song One',
+                artist: 'Band A',
+                durationMs: 140000,
+              ),
+              RemoteQueueItem(
+                id: 't-p2',
+                title: 'Partisan Song Two',
+                artist: 'Band B',
+                durationMs: 180000,
+              ),
+            ],
+          ),
+        ],
+        sendCommand: (_, __, ___) async {},
+      );
+
+      await manager.connectToHost(host);
+      tester.view.physicalSize = const Size(430, 932);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RemoteControlView(
+            sessionManager: manager,
+            artStore: artStore,
+            initialHost: host,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Playlists'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Playlists'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('playlist_card_pl-partisan')),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Partisan').last);
+      await tester.pumpAndSettle();
+
+      final row1Material = tester.widget<Material>(
+        find.byKey(const ValueKey('playlist_track_pl-partisan_0')),
+      );
+      final row2Material = tester.widget<Material>(
+        find.byKey(const ValueKey('playlist_track_pl-partisan_1')),
+      );
+      expect(row1Material.color, Colors.transparent);
+      expect(row2Material.color, AppTheme.accent.withValues(alpha: 0.12));
+
+      final row2Title = tester.widget<Text>(find.text('Partisan Song Two').last);
+      expect(row2Title.style?.color, AppTheme.accent);
+      expect(find.byIcon(Icons.equalizer_rounded), findsOneWidget);
+
+      // Isolated positionMs update keeps highlight and expanded state intact
+      manager.snapshotNotifier.value = RemotePlaybackSnapshot(
+        isPlaying: true,
+        positionMs: 45000,
+        durationMs: 180000,
+        contextName: 'Partisan',
+        currentTrack: RemoteTrackInfo(
+          id: 't-p2',
+          title: 'Partisan Song Two',
+          artist: 'Band B',
+          durationMs: 180000,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('0:45'), findsOneWidget);
+      expect(
+        tester
+            .widget<Text>(find.text('Partisan Song Two').last)
+            .style
+            ?.color,
+        AppTheme.accent,
+      );
+
+      // Changing currentTrack.id moves the highlight to the new active track
+      manager.snapshotNotifier.value = RemotePlaybackSnapshot(
+        isPlaying: true,
+        positionMs: 5000,
+        durationMs: 140000,
+        contextName: 'Partisan',
+        currentTrack: RemoteTrackInfo(
+          id: 't-p1',
+          title: 'Partisan Song One',
+          artist: 'Band A',
+          durationMs: 140000,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<Material>(
+              find.byKey(const ValueKey('playlist_track_pl-partisan_0')),
+            )
+            .color,
+        AppTheme.accent.withValues(alpha: 0.12),
+      );
+      expect(
+        tester
+            .widget<Material>(
+              find.byKey(const ValueKey('playlist_track_pl-partisan_1')),
+            )
+            .color,
+        Colors.transparent,
+      );
+      expect(
+        tester
+            .widget<Text>(find.text('Partisan Song One').last)
+            .style
+            ?.color,
+        AppTheme.accent,
+      );
 
       manager.dispose();
     });

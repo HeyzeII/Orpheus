@@ -227,7 +227,8 @@ void main() {
       expect(adapter.lastShuffleArg, isNull);
       expect(adapter.shuffleEnabled, isFalse);
 
-      // Atomic shuffle: true enables shuffle when it was false
+      // Atomic shuffle: true enables shuffle when it was false and avoids index 0
+      // when playlist has > 1 track
       final shuffledSnap1 = await client.sendRemoteCommand(
         host,
         token,
@@ -237,6 +238,7 @@ void main() {
       expect(adapter.shuffleEnabled, isTrue);
       expect(shuffledSnap1.shuffle, isTrue);
       expect(shuffledSnap1.contextName, 'Night Mix');
+      expect(shuffledSnap1.currentTrack?.id, 't2');
 
       // Atomic shuffle: true keeps shuffle true (never toggles it off)
       final shuffledSnap2 = await client.sendRemoteCommand(
@@ -247,6 +249,7 @@ void main() {
       expect(adapter.lastShuffleArg, isTrue);
       expect(adapter.shuffleEnabled, isTrue);
       expect(shuffledSnap2.shuffle, isTrue);
+      expect(shuffledSnap2.currentTrack?.id, 't2');
 
       await server.stop();
       controller.dispose();

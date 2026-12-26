@@ -526,7 +526,9 @@ class RemoteHostController {
           if (command.index != null) {
             rawIdx = command.index!;
           } else if (command.shuffle == true) {
-            rawIdx = Random().nextInt(entry.tracks.length);
+            rawIdx = entry.tracks.length > 1
+                ? 1 + Random().nextInt(entry.tracks.length - 1)
+                : 0;
           } else {
             rawIdx = 0;
           }
