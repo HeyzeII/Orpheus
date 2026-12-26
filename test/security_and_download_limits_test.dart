@@ -58,6 +58,7 @@ class _SecPlayerAdapter implements RemotePlayerAdapter {
     List<Track> tracks, {
     int initialIndex = 0,
     String? contextName,
+    bool? shuffle,
   }) async {}
   @override
   bool isTrackLiked(String trackId) => false;

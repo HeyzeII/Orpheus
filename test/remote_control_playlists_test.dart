@@ -50,12 +50,17 @@ class _PlaylistTestPlayerAdapter implements RemotePlayerAdapter {
   @override
   Future<void> playContextQueueItem(int relativeIndex) async {}
 
+  bool? lastShuffleArg;
+
   @override
   Future<void> loadPlaylist(
     List<Track> tracks, {
     int initialIndex = 0,
     String? contextName,
+    bool? shuffle,
   }) async {
+    lastShuffleArg = shuffle;
+    if (shuffle != null) shuffleEnabled = shuffle;
     if (contextName != null) this.contextName = contextName;
     contextQueue = List<Track>.from(tracks);
     if (tracks.isNotEmpty) {
@@ -122,12 +127,27 @@ void main() {
       expect(parsedSnap.contextName, 'Night Drive');
     });
 
-    test('RemoteCommand.playPlaylist serializes and validates payload', () {
+    test('RemoteCommand.playPlaylist serializes and validates payload including optional shuffle', () {
       final cmd = RemoteCommand.playPlaylist('pl-42', index: 3);
-      final parsed = RemoteCommand.fromJson(cmd.toJson());
+      final jsonWithoutShuffle = cmd.toJson();
+      expect(jsonWithoutShuffle.containsKey('shuffle'), isFalse);
+      final parsed = RemoteCommand.fromJson(jsonWithoutShuffle);
       expect(parsed.type, RemoteCommandType.playPlaylist);
       expect(parsed.playlistId, 'pl-42');
       expect(parsed.index, 3);
+      expect(parsed.shuffle, isNull);
+
+      final shuffledCmd = RemoteCommand.playPlaylist('pl-42', shuffle: true);
+      final shuffledJson = shuffledCmd.toJson();
+      expect(shuffledJson['shuffle'], isTrue);
+      final parsedShuffled = RemoteCommand.fromJson(shuffledJson);
+      expect(parsedShuffled.playlistId, 'pl-42');
+      expect(parsedShuffled.index, isNull);
+      expect(parsedShuffled.shuffle, isTrue);
+
+      final unshuffledCmd = RemoteCommand.playPlaylist('pl-42', index: 0, shuffle: false);
+      final parsedUnshuffled = RemoteCommand.fromJson(unshuffledCmd.toJson());
+      expect(parsedUnshuffled.shuffle, isFalse);
 
       expect(
         () => RemoteCommand.fromJson({'type': 'playPlaylist', 'playlistId': '   '}),
@@ -204,6 +224,29 @@ void main() {
       expect(updatedSnap.currentTrack?.id, 't2');
       expect(adapter.currentTrack?.trackId, 't2');
       expect(adapter.contextName, 'Night Mix');
+      expect(adapter.lastShuffleArg, isNull);
+      expect(adapter.shuffleEnabled, isFalse);
+
+      // Atomic shuffle: true enables shuffle when it was false
+      final shuffledSnap1 = await client.sendRemoteCommand(
+        host,
+        token,
+        RemoteCommand.playPlaylist('pl-night', shuffle: true),
+      );
+      expect(adapter.lastShuffleArg, isTrue);
+      expect(adapter.shuffleEnabled, isTrue);
+      expect(shuffledSnap1.shuffle, isTrue);
+      expect(shuffledSnap1.contextName, 'Night Mix');
+
+      // Atomic shuffle: true keeps shuffle true (never toggles it off)
+      final shuffledSnap2 = await client.sendRemoteCommand(
+        host,
+        token,
+        RemoteCommand.playPlaylist('pl-night', shuffle: true),
+      );
+      expect(adapter.lastShuffleArg, isTrue);
+      expect(adapter.shuffleEnabled, isTrue);
+      expect(shuffledSnap2.shuffle, isTrue);
 
       await server.stop();
       controller.dispose();

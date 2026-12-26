@@ -143,5 +143,149 @@ void main() {
 
       manager.dispose();
     });
+
+    testWidgets(
+        'renders Liked Tracks blue-pink badge, expanded shuffle/play/close actions, and compact rows without overflow',
+        (tester) async {
+      PlatformCapabilities.setOperatingSystemOverride('android');
+
+      final sentCommands = <RemoteCommand>[];
+      final host = DiscoveredNode(
+        deviceId: 'host-pl-design',
+        deviceName: 'Desktop',
+        platform: 'linux',
+        port: 50505,
+        address: InternetAddress.loopbackIPv4,
+        version: '1.0.0',
+        lastSeen: DateTime.now(),
+      );
+
+      final artStore = EphemeralRemoteArtStore();
+      final manager = RemoteControlSessionManager(
+        artStore: artStore,
+        pollInterval: const Duration(hours: 1),
+        requestPair: (_) async => const RemotePairResult(
+          status: RemotePairStatus.approved,
+          sessionToken: 'tok-pl-design',
+        ),
+        fetchSnapshot: (_, __) async => RemotePlaybackSnapshot(
+          isPlaying: true,
+          positionMs: 10000,
+          durationMs: 180000,
+          currentTrack: RemoteTrackInfo(
+            id: 't0',
+            title: 'Current Song',
+            artist: 'Artist 0',
+            durationMs: 180000,
+          ),
+        ),
+        fetchPlaylists: (_, __) async => [
+          RemotePlaylistSummary(
+            playlistId: '__liked__',
+            name: 'Liked Tracks',
+            isDefault: true,
+            tracks: [
+              RemoteQueueItem(
+                id: 't-fav',
+                title: 'Favorite Song',
+                artist: 'Fav Artist',
+                durationMs: 195000,
+              ),
+            ],
+          ),
+          RemotePlaylistSummary(
+            playlistId: 'pl-normal',
+            name: 'Focus Flow With A Long Title',
+            isDefault: false,
+            tracks: [
+              RemoteQueueItem(
+                id: 't-norm',
+                title: 'Ambient One',
+                artist: 'Deep Artist',
+                durationMs: 125000,
+              ),
+            ],
+          ),
+        ],
+        sendCommand: (_, __, cmd) async => sentCommands.add(cmd),
+      );
+
+      await manager.connectToHost(host);
+      // Narrow mobile viewport to verify zero overflow on expanded header & compact rows
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RemoteControlView(
+            sessionManager: manager,
+            artStore: artStore,
+            initialHost: host,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('Playlists'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Playlists'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('playlist_card___liked__')), findsOneWidget);
+      expect(find.byKey(const ValueKey('playlist_card_pl-normal')), findsOneWidget);
+      expect(find.byIcon(Icons.queue_music_rounded), findsOneWidget);
+
+      // Expand Liked Tracks and verify shuffle, play, close controls & compact row
+      await tester.ensureVisible(find.text('Liked Tracks'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Liked Tracks'));
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Aleatorio en playlist'), findsOneWidget);
+      expect(find.byTooltip('Cerrar playlist'), findsOneWidget);
+      expect(find.text('Favorite Song'), findsOneWidget);
+      expect(find.text('Fav Artist'), findsOneWidget);
+      expect(find.text('3:15'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Aleatorio en playlist'));
+      await tester.pumpAndSettle();
+      expect(sentCommands.last.type, RemoteCommandType.playPlaylist);
+      expect(sentCommands.last.playlistId, '__liked__');
+      expect(sentCommands.last.shuffle, isTrue);
+      expect(sentCommands.last.index, isNull);
+
+      // Exclusive accordion: expanding another playlist collapses Liked Tracks
+      await tester.ensureVisible(find.text('Focus Flow With A Long Title'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Focus Flow With A Long Title'));
+      await tester.pumpAndSettle();
+      expect(find.text('Favorite Song'), findsNothing);
+      expect(find.text('Ambient One'), findsOneWidget);
+
+      // Updating positionMs updates seekbar without collapsing expanded playlist
+      manager.snapshotNotifier.value = RemotePlaybackSnapshot(
+        isPlaying: true,
+        positionMs: 45000,
+        durationMs: 180000,
+        currentTrack: RemoteTrackInfo(
+          id: 't0',
+          title: 'Current Song',
+          artist: 'Artist 0',
+          durationMs: 180000,
+        ),
+      );
+      await tester.pump();
+      expect(find.text('0:45'), findsOneWidget);
+      expect(find.text('Ambient One'), findsOneWidget);
+
+      // Close Focus Flow via the collapse button
+      await tester.tap(find.byTooltip('Cerrar playlist'));
+      await tester.pumpAndSettle();
+      expect(find.text('Ambient One'), findsNothing);
+
+      manager.dispose();
+    });
   });
 }

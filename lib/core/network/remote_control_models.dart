@@ -364,6 +364,7 @@ class RemoteCommand {
   final int? index;
   final String? playlistId;
   final String? trackId;
+  final bool? shuffle;
 
   const RemoteCommand._({
     required this.type,
@@ -372,6 +373,7 @@ class RemoteCommand {
     this.index,
     this.playlistId,
     this.trackId,
+    this.shuffle,
   });
 
   const RemoteCommand.play() : this._(type: RemoteCommandType.play);
@@ -403,7 +405,11 @@ class RemoteCommand {
     );
   }
 
-  factory RemoteCommand.playPlaylist(String playlistId, {int? index}) {
+  factory RemoteCommand.playPlaylist(
+    String playlistId, {
+    int? index,
+    bool? shuffle,
+  }) {
     final cleanId = playlistId.trim();
     if (cleanId.isEmpty) {
       throw const FormatException('playlistId cannot be empty');
@@ -412,6 +418,7 @@ class RemoteCommand {
       type: RemoteCommandType.playPlaylist,
       playlistId: cleanId,
       index: index == null ? null : (index < 0 ? 0 : index),
+      shuffle: shuffle,
     );
   }
 
@@ -436,6 +443,7 @@ class RemoteCommand {
         if (index != null) 'index': index,
         if (playlistId != null) 'playlistId': playlistId,
         if (trackId != null) 'trackId': trackId,
+        if (shuffle != null) 'shuffle': shuffle,
       };
 
   factory RemoteCommand.fromJson(Map<String, dynamic> json) {
@@ -472,7 +480,9 @@ class RemoteCommand {
         final int? idx = rawIdx is num
             ? (rawIdx.toInt() < 0 ? 0 : rawIdx.toInt())
             : null;
-        return RemoteCommand.playPlaylist(rawId, index: idx);
+        final rawShuffle = json['shuffle'];
+        final bool? shuffle = rawShuffle is bool ? rawShuffle : null;
+        return RemoteCommand.playPlaylist(rawId, index: idx, shuffle: shuffle);
       case RemoteCommandType.toggleLike:
         final rawTrackId = json['trackId']?.toString().trim();
         return RemoteCommand.toggleLike(

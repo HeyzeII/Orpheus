@@ -68,6 +68,7 @@ class _FakePlayerAdapter implements RemotePlayerAdapter {
     List<Track> tracks, {
     int initialIndex = 0,
     String? contextName,
+    bool? shuffle,
   }) async {
     if (contextName != null) this.contextName = contextName;
     contextQueue = List<Track>.from(tracks);

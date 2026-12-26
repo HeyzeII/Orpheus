@@ -38,6 +38,7 @@ abstract class RemotePlayerAdapter {
     List<Track> tracks, {
     int initialIndex = 0,
     String? contextName,
+    bool? shuffle,
   });
   bool isTrackLiked(String trackId);
   Future<bool> toggleTrackLike(String trackId);
@@ -91,11 +92,13 @@ class _AudioPlayerServiceAdapter implements RemotePlayerAdapter {
     List<Track> tracks, {
     int initialIndex = 0,
     String? contextName,
+    bool? shuffle,
   }) =>
       _service.loadPlaylist(
         tracks,
         initialIndex: initialIndex,
         contextName: contextName,
+        shuffle: shuffle,
       );
   @override
   bool isTrackLiked(String trackId) =>
@@ -519,12 +522,20 @@ class RemoteHostController {
         }
         final entry = match.first;
         if (entry.tracks.isNotEmpty) {
-          final rawIdx = command.index ?? 0;
+          final int rawIdx;
+          if (command.index != null) {
+            rawIdx = command.index!;
+          } else if (command.shuffle == true) {
+            rawIdx = Random().nextInt(entry.tracks.length);
+          } else {
+            rawIdx = 0;
+          }
           final safeIdx = rawIdx.clamp(0, entry.tracks.length - 1);
           await _player.loadPlaylist(
             entry.tracks,
             initialIndex: safeIdx,
             contextName: entry.playlist.name,
+            shuffle: command.shuffle,
           );
         }
         break;

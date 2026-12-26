@@ -506,6 +506,7 @@ class AudioPlayerService {
     List<Track> newContext, {
     int? initialIndex,
     String? contextName,
+    bool? shuffle,
   }) async {
     if (newContext.isEmpty) {
       await stopAndReset();
@@ -513,6 +514,10 @@ class AudioPlayerService {
     }
 
     if (contextName != null) _contextName = contextName;
+    if (shuffle != null && _shuffle != shuffle) {
+      _shuffle = shuffle;
+      _shuffleController.add(_shuffle);
+    }
     _consecutiveErrors = 0;
     _navigationStack.clear();
     _isTransientActive = false;
@@ -554,19 +559,23 @@ class AudioPlayerService {
   /// Sets the playback context with [tracks] starting at [initialIndex].
   Future<void> loadPlaylist(
     List<Track> tracks, {
-    int initialIndex = 0,
+    int? initialIndex,
     String? contextName,
+    bool? shuffle,
   }) async {
     if (tracks.isEmpty) {
       await stopAndReset();
       return;
     }
-    final targetIdx = initialIndex.clamp(0, tracks.length - 1);
+    final resolvedIdx = initialIndex ??
+        (shuffle == true ? Random().nextInt(tracks.length) : 0);
+    final targetIdx = resolvedIdx.clamp(0, tracks.length - 1);
     await playFromExternalContext(
       tracks[targetIdx],
       tracks,
       initialIndex: targetIdx,
       contextName: contextName,
+      shuffle: shuffle,
     );
   }
 

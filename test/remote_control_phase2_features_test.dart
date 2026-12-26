@@ -55,6 +55,7 @@ class _Phase2PlayerAdapter implements RemotePlayerAdapter {
     List<Track> tracks, {
     int initialIndex = 0,
     String? contextName,
+    bool? shuffle,
   }) async {}
 
   @override

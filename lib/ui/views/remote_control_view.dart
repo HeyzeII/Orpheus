@@ -911,129 +911,335 @@ class _RemoteControlViewState extends State<RemoteControlView> {
     return Column(
       children: [
         for (final pl in playlists) ...[
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            leading: Icon(
-              pl.isDefault
-                  ? Icons.favorite_rounded
-                  : Icons.queue_music_rounded,
-              color: _expandedPlaylistId == pl.playlistId
-                  ? AppTheme.accent
-                  : AppTheme.textSecondary,
-              size: 20,
-            ),
-            title: Text(
-              pl.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontFamily: 'Inter',
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
-                color: AppTheme.textPrimary,
-              ),
-            ),
-            subtitle: Text(
-              '${pl.trackCount} ${pl.trackCount == 1 ? 'pista' : 'pistas'}',
-              style: const TextStyle(
-                fontFamily: 'Inter',
-                fontSize: 12,
-                color: AppTheme.textSecondary,
-              ),
-            ),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  icon: const Icon(Icons.play_arrow_rounded),
-                  tooltip: 'Reproducir playlist',
-                  color: AppTheme.accent,
-                  onPressed: isReconnecting || pl.trackCount == 0
-                      ? null
-                      : () => _send(RemoteCommand.playPlaylist(pl.playlistId)),
+          _buildPlaylistCard(pl: pl, isReconnecting: isReconnecting),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildPlaylistCard({
+    required RemotePlaylistSummary pl,
+    required bool isReconnecting,
+  }) {
+    final isLiked = pl.playlistId == '__liked__' || pl.isDefault;
+    final isExpanded = _expandedPlaylistId == pl.playlistId;
+
+    final Color cardColor = isLiked
+        ? const Color(0xFF3B82F6).withValues(alpha: isExpanded ? 0.14 : 0.09)
+        : AppTheme.bgSurface.withValues(alpha: isExpanded ? 0.85 : 0.65);
+
+    final Color borderColor = isLiked
+        ? const Color(0xFFEC4899).withValues(alpha: isExpanded ? 0.55 : 0.35)
+        : (isExpanded
+            ? AppTheme.accent.withValues(alpha: 0.45)
+            : AppTheme.divider);
+
+    void toggleExpand() {
+      if (pl.tracks.isEmpty) return;
+      setState(() {
+        _expandedPlaylistId = isExpanded ? null : pl.playlistId;
+      });
+    }
+
+    return Container(
+      key: ValueKey('playlist_card_${pl.playlistId}'),
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(
+        color: cardColor,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        children: [
+          Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: pl.tracks.isEmpty ? null : toggleExpand,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
                 ),
-                if (pl.tracks.isNotEmpty)
-                  Icon(
-                    _expandedPlaylistId == pl.playlistId
-                        ? Icons.expand_less_rounded
-                        : Icons.expand_more_rounded,
-                    color: AppTheme.textHint,
-                    size: 20,
-                  ),
-              ],
+                child: Row(
+                  children: [
+                    _PlaylistLeadingBadge(
+                      isLiked: isLiked,
+                      isExpanded: isExpanded,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            pl.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontFamily: 'Inter',
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${pl.trackCount} ${pl.trackCount == 1 ? 'pista' : 'pistas'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontFamily: 'Inter',
+                              fontSize: 12,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (isExpanded)
+                          SizedBox(
+                            width: 36,
+                            height: 36,
+                            child: IconButton(
+                              padding: EdgeInsets.zero,
+                              visualDensity: VisualDensity.compact,
+                              iconSize: 19,
+                              icon: const Icon(Icons.shuffle_rounded),
+                              tooltip: 'Aleatorio en playlist',
+                              color: AppTheme.textSecondary,
+                              onPressed: isReconnecting || pl.trackCount == 0
+                                  ? null
+                                  : () => _send(
+                                        RemoteCommand.playPlaylist(
+                                          pl.playlistId,
+                                          shuffle: true,
+                                        ),
+                                      ),
+                            ),
+                          ),
+                        SizedBox(
+                          width: 36,
+                          height: 36,
+                          child: IconButton(
+                            padding: EdgeInsets.zero,
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 22,
+                            icon: const Icon(Icons.play_arrow_rounded),
+                            tooltip: 'Reproducir playlist',
+                            color: AppTheme.accent,
+                            onPressed: isReconnecting || pl.trackCount == 0
+                                ? null
+                                : () => _send(
+                                      RemoteCommand.playPlaylist(pl.playlistId),
+                                    ),
+                          ),
+                        ),
+                        if (pl.tracks.isNotEmpty)
+                          if (isExpanded)
+                            SizedBox(
+                              width: 36,
+                              height: 36,
+                              child: IconButton(
+                                padding: EdgeInsets.zero,
+                                visualDensity: VisualDensity.compact,
+                                iconSize: 20,
+                                icon: const Icon(Icons.expand_less_rounded),
+                                tooltip: 'Cerrar playlist',
+                                color: AppTheme.textHint,
+                                onPressed: toggleExpand,
+                              ),
+                            )
+                          else
+                            const Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 6),
+                              child: Icon(
+                                Icons.expand_more_rounded,
+                                color: AppTheme.textHint,
+                                size: 20,
+                              ),
+                            ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
             ),
-            onTap: pl.tracks.isEmpty
-                ? null
-                : () {
-                    setState(() {
-                      _expandedPlaylistId =
-                          _expandedPlaylistId == pl.playlistId
-                              ? null
-                              : pl.playlistId;
-                    });
-                  },
           ),
-          if (_expandedPlaylistId == pl.playlistId)
+          if (isExpanded) ...[
+            Divider(
+              height: 1,
+              thickness: 1,
+              color: borderColor.withValues(alpha: 0.45),
+            ),
             Padding(
-              padding: const EdgeInsets.only(left: 20, bottom: 8),
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
               child: Column(
                 children: [
                   for (int idx = 0; idx < pl.tracks.length; idx++)
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      dense: true,
-                      leading: Text(
-                        '${idx + 1}',
-                        style: const TextStyle(
-                          fontFamily: 'JetBrainsMono',
-                          fontSize: 11.5,
-                          color: AppTheme.textHint,
-                        ),
-                      ),
-                      title: Text(
-                        pl.tracks[idx].title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontFamily: 'Inter',
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: AppTheme.textPrimary,
-                        ),
-                      ),
-                      subtitle: Text(
-                        pl.tracks[idx].artist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontFamily: 'Inter',
-                          fontSize: 11.5,
-                          color: AppTheme.textSecondary,
-                        ),
-                      ),
-                      trailing: Text(
-                        _formatMs(pl.tracks[idx].durationMs),
-                        style: const TextStyle(
-                          fontFamily: 'JetBrainsMono',
-                          fontSize: 11,
-                          color: AppTheme.textHint,
-                        ),
-                      ),
-                      onTap: isReconnecting
-                          ? null
-                          : () => _send(
-                                RemoteCommand.playPlaylist(
-                                  pl.playlistId,
-                                  index: idx,
+                    Material(
+                      key: ValueKey('playlist_track_${pl.playlistId}_$idx'),
+                      color: Colors.transparent,
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: isReconnecting
+                            ? null
+                            : () => _send(
+                                  RemoteCommand.playPlaylist(
+                                    pl.playlistId,
+                                    index: idx,
+                                  ),
+                                ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 7,
+                          ),
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: 22,
+                                child: Text(
+                                  '${idx + 1}',
+                                  style: const TextStyle(
+                                    fontFamily: 'JetBrainsMono',
+                                    fontSize: 11,
+                                    color: AppTheme.textHint,
+                                  ),
                                 ),
                               ),
+                              Expanded(
+                                child: Row(
+                                  children: [
+                                    Flexible(
+                                      flex: 3,
+                                      child: Text(
+                                        pl.tracks[idx].title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontFamily: 'Inter',
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppTheme.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    const Text(
+                                      ' · ',
+                                      style: TextStyle(
+                                        fontFamily: 'Inter',
+                                        fontSize: 12,
+                                        color: AppTheme.textHint,
+                                      ),
+                                    ),
+                                    Flexible(
+                                      flex: 2,
+                                      child: Text(
+                                        pl.tracks[idx].artist,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontFamily: 'Inter',
+                                          fontSize: 12,
+                                          color: AppTheme.textSecondary,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              const Text(
+                                '· ',
+                                style: TextStyle(
+                                  fontFamily: 'Inter',
+                                  fontSize: 11,
+                                  color: AppTheme.textHint,
+                                ),
+                              ),
+                              Text(
+                                _formatMs(pl.tracks[idx].durationMs),
+                                style: const TextStyle(
+                                  fontFamily: 'JetBrainsMono',
+                                  fontSize: 11,
+                                  color: AppTheme.textHint,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                 ],
               ),
             ),
+          ],
         ],
-      ],
+      ),
+    );
+  }
+}
+
+class _PlaylistLeadingBadge extends StatelessWidget {
+  const _PlaylistLeadingBadge({
+    required this.isLiked,
+    required this.isExpanded,
+  });
+
+  final bool isLiked;
+  final bool isExpanded;
+
+  @override
+  Widget build(BuildContext context) {
+    if (isLiked) {
+      return Container(
+        width: 38,
+        height: 38,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(10),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0xFF3B82F6),
+              Color(0xFFEC4899),
+            ],
+          ),
+        ),
+        alignment: Alignment.center,
+        child: const Icon(
+          Icons.favorite_rounded,
+          color: Colors.white,
+          size: 19,
+        ),
+      );
+    }
+
+    return Container(
+      width: 38,
+      height: 38,
+      decoration: BoxDecoration(
+        color: AppTheme.bgHover,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isExpanded
+              ? AppTheme.accent.withValues(alpha: 0.45)
+              : AppTheme.divider,
+        ),
+      ),
+      alignment: Alignment.center,
+      child: Icon(
+        Icons.queue_music_rounded,
+        color: isExpanded ? AppTheme.accent : AppTheme.textSecondary,
+        size: 19,
+      ),
     );
   }
 }
